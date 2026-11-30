@@ -97,6 +97,64 @@ static int tls_verify_callback(int preverify_ok, X509_STORE_CTX *ctx)
 	return preverify_ok;
 }
 
+static int tls_configure_ca(SSL_CTX *ctx, const struct common_conf *conf)
+{
+	/* Load system default CA store first, and optionally combine with custom CA file (frp v0.72.0) */
+	int default_ca_ok = (SSL_CTX_set_default_verify_paths(ctx) == 1);
+	int has_ca = (conf->tls_trusted_ca_file && conf->tls_trusted_ca_file[0] != '\0');
+
+	if (has_ca) {
+		if (SSL_CTX_load_verify_locations(ctx, conf->tls_trusted_ca_file, NULL) != 1) {
+			debug(LOG_ERR, "[TLS] Failed to load CA file: %s", conf->tls_trusted_ca_file);
+			tls_log_errors("SSL_CTX_load_verify_locations");
+			return -1;
+		}
+		debug(LOG_DEBUG, "[TLS] CA file loaded (combined with system CAs): %s", conf->tls_trusted_ca_file);
+	} else {
+		if (!default_ca_ok) {
+			debug(LOG_ERR, "[TLS] Failed to load system default CA store");
+			tls_log_errors("SSL_CTX_set_default_verify_paths");
+			return -1;
+		}
+		debug(LOG_DEBUG, "[TLS] Using system default CA store");
+	}
+	SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, tls_verify_callback);
+	return 0;
+}
+
+static int tls_configure_client_cert(SSL_CTX *ctx, const struct common_conf *conf)
+{
+	int has_cert = (conf->tls_cert_file && conf->tls_cert_file[0] != '\0');
+	int has_key = (conf->tls_key_file && conf->tls_key_file[0] != '\0');
+
+	if (has_cert != has_key) {
+		debug(LOG_ERR, "[TLS] Both tls_cert_file and tls_key_file must be configured together");
+		return -1;
+	}
+	if (!has_cert)
+		return 0;
+
+	if (SSL_CTX_use_certificate_chain_file(ctx, conf->tls_cert_file) != 1) {
+		debug(LOG_ERR, "[TLS] Failed to load client cert: %s", conf->tls_cert_file);
+		tls_log_errors("SSL_CTX_use_certificate_chain_file");
+		return -1;
+	}
+	debug(LOG_DEBUG, "[TLS] Client certificate loaded: %s", conf->tls_cert_file);
+
+	if (SSL_CTX_use_PrivateKey_file(ctx, conf->tls_key_file, SSL_FILETYPE_PEM) != 1) {
+		debug(LOG_ERR, "[TLS] Failed to load private key: %s", conf->tls_key_file);
+		tls_log_errors("SSL_CTX_use_PrivateKey_file");
+		return -1;
+	}
+	if (SSL_CTX_check_private_key(ctx) != 1) {
+		debug(LOG_ERR, "[TLS] Private key does not match certificate");
+		tls_log_errors("SSL_CTX_check_private_key");
+		return -1;
+	}
+	debug(LOG_DEBUG, "[TLS] Private key loaded: %s", conf->tls_key_file);
+	return 0;
+}
+
 /**
  * Initialize the global SSL_CTX from common_conf settings.
  *
@@ -120,71 +178,11 @@ int tls_init(void)
 	/* Set minimum TLS version to 1.2 */
 	SSL_CTX_set_min_proto_version(g_ssl_ctx, TLS1_2_VERSION);
 
-	/* Load system default CA store first, and optionally combine with custom CA file (frp v0.72.0) */
-	int default_ca_ok = (SSL_CTX_set_default_verify_paths(g_ssl_ctx) == 1);
-	int has_ca = (conf->tls_trusted_ca_file && conf->tls_trusted_ca_file[0] != '\0');
-	int has_cert = (conf->tls_cert_file && conf->tls_cert_file[0] != '\0');
-	int has_key = (conf->tls_key_file && conf->tls_key_file[0] != '\0');
-
-	if (has_cert != has_key) {
-		debug(LOG_ERR, "[TLS] Both tls_cert_file and tls_key_file must be configured together");
+	if (tls_configure_ca(g_ssl_ctx, conf) != 0 ||
+	    tls_configure_client_cert(g_ssl_ctx, conf) != 0) {
 		SSL_CTX_free(g_ssl_ctx);
 		g_ssl_ctx = NULL;
 		return -1;
-	}
-
-	if (has_ca) {
-		if (SSL_CTX_load_verify_locations(g_ssl_ctx, conf->tls_trusted_ca_file, NULL) != 1) {
-			debug(LOG_ERR, "[TLS] Failed to load CA file: %s", conf->tls_trusted_ca_file);
-			tls_log_errors("SSL_CTX_load_verify_locations");
-			SSL_CTX_free(g_ssl_ctx);
-			g_ssl_ctx = NULL;
-			return -1;
-		}
-		SSL_CTX_set_verify(g_ssl_ctx, SSL_VERIFY_PEER, tls_verify_callback);
-		debug(LOG_DEBUG, "[TLS] CA file loaded (combined with system CAs): %s", conf->tls_trusted_ca_file);
-	} else {
-		if (!default_ca_ok) {
-			debug(LOG_ERR, "[TLS] Failed to load system default CA store");
-			tls_log_errors("SSL_CTX_set_default_verify_paths");
-			SSL_CTX_free(g_ssl_ctx);
-			g_ssl_ctx = NULL;
-			return -1;
-		}
-		SSL_CTX_set_verify(g_ssl_ctx, SSL_VERIFY_PEER, tls_verify_callback);
-		debug(LOG_DEBUG, "[TLS] Using system default CA store");
-	}
-
-	/* Load client certificate + key (optional, for mutual TLS) */
-	if (has_cert) {
-		if (SSL_CTX_use_certificate_chain_file(g_ssl_ctx, conf->tls_cert_file) != 1) {
-			debug(LOG_ERR, "[TLS] Failed to load client cert: %s", conf->tls_cert_file);
-			tls_log_errors("SSL_CTX_use_certificate_chain_file");
-			SSL_CTX_free(g_ssl_ctx);
-			g_ssl_ctx = NULL;
-			return -1;
-		}
-		debug(LOG_DEBUG, "[TLS] Client certificate loaded: %s", conf->tls_cert_file);
-	}
-
-	if (has_key) {
-		if (SSL_CTX_use_PrivateKey_file(g_ssl_ctx, conf->tls_key_file, SSL_FILETYPE_PEM) != 1) {
-			debug(LOG_ERR, "[TLS] Failed to load private key: %s", conf->tls_key_file);
-			tls_log_errors("SSL_CTX_use_PrivateKey_file");
-			SSL_CTX_free(g_ssl_ctx);
-			g_ssl_ctx = NULL;
-			return -1;
-		}
-
-		/* Verify private key matches certificate */
-		if (SSL_CTX_check_private_key(g_ssl_ctx) != 1) {
-			debug(LOG_ERR, "[TLS] Private key does not match certificate");
-			tls_log_errors("SSL_CTX_check_private_key");
-			SSL_CTX_free(g_ssl_ctx);
-			g_ssl_ctx = NULL;
-			return -1;
-		}
-		debug(LOG_DEBUG, "[TLS] Private key loaded: %s", conf->tls_key_file);
 	}
 
 	debug(LOG_INFO, "[TLS] SSL context initialized (TLS 1.2+)");

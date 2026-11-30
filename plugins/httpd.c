@@ -9,6 +9,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <errno.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include "../debug.h"
 #include "../mongoose.h"
@@ -49,6 +51,120 @@ httpd_handler(struct mg_connection *c, int ev, void *ev_data, void *fn_data)
     }
 }
 
+static int
+is_dot_segment(const char *seg, size_t slen)
+{
+    return slen == 1 && seg[0] == '.';
+}
+
+static int
+is_dotdot_segment(const char *seg, size_t slen)
+{
+    return slen == 2 && seg[0] == '.' && seg[1] == '.';
+}
+
+static size_t
+pop_path_segment(char *out, size_t len)
+{
+    while (len > 1 && out[len - 1] != '/')
+        len--;
+    if (len > 1)
+        len--;
+    out[len] = '\0';
+    return len;
+}
+
+static int
+append_path_segment(char *out, size_t out_size, size_t *len,
+                    const char *seg, size_t slen)
+{
+    size_t sep = (*len > 1) ? 1 : 0;
+    if (*len + sep + slen >= out_size) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    if (sep)
+        out[(*len)++] = '/';
+    memcpy(out + *len, seg, slen);
+    *len += slen;
+    out[*len] = '\0';
+    return 0;
+}
+
+static int
+normalize_abs_path(const char *src, char *out, size_t out_size)
+{
+    if (out_size < 2)
+        return -1;
+    out[0] = '/';
+    out[1] = '\0';
+    size_t len = 1;
+
+    const char *p = src;
+    while (*p) {
+        while (*p == '/')
+            p++;
+        if (!*p)
+            break;
+        const char *seg = p;
+        while (*p && *p != '/')
+            p++;
+        size_t slen = (size_t)(p - seg);
+        if (is_dot_segment(seg, slen))
+            continue;
+        if (is_dotdot_segment(seg, slen)) {
+            len = pop_path_segment(out, len);
+        } else if (append_path_segment(out, out_size, &len, seg, slen) != 0) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static int
+build_abs_input_path(const char *root_spec, char *combined, size_t combined_size)
+{
+    int n;
+    if (root_spec[0] == '/') {
+        n = snprintf(combined, combined_size, "%s", root_spec);
+    } else {
+        char cwd[MG_PATH_MAX];
+        if (!getcwd(cwd, sizeof(cwd)))
+            return -1;
+        n = snprintf(combined, combined_size, "%s/%s", cwd, root_spec);
+    }
+    if (n < 0 || (size_t)n >= combined_size) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    return 0;
+}
+
+static int
+resolve_httpd_root(const char *root_spec, char *out, size_t out_size)
+{
+    struct stat st;
+    if (stat(root_spec, &st) != 0)
+        return -1;
+    if (!S_ISDIR(st.st_mode)) {
+        errno = ENOTDIR;
+        return -1;
+    }
+
+    char combined[MG_PATH_MAX * 2];
+    if (build_abs_input_path(root_spec, combined, sizeof(combined)) != 0)
+        return -1;
+    if (normalize_abs_path(combined, out, out_size) != 0)
+        return -1;
+
+    struct stat resolved_st;
+    if (stat(out, &resolved_st) != 0 || !S_ISDIR(resolved_st.st_mode)) {
+        errno = ENOENT;
+        return -1;
+    }
+    return 0;
+}
+
 static void *
 httpd_thread(void *arg)
 {
@@ -72,8 +188,7 @@ httpd_thread(void *arg)
     // Do the conversion only if the root dir spec does not contain overrides
     if (strchr(root_spec, ',') == NULL)
     {
-        char *result = realpath(root_spec, path);
-        if (result == NULL) {
+        if (resolve_httpd_root(root_spec, path, sizeof(path)) != 0) {
             debug(LOG_ERR, "Failed to resolve real path for %s: %s", root_spec, strerror(errno));
             free(root_spec);
             return NULL;

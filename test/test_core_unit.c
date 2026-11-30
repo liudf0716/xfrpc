@@ -1644,9 +1644,39 @@ static void *echo_backend_thread(void *arg)
 	return NULL;
 }
 
-static void test_httpd_and_tcp_redir_reload(void)
+static int connect_loopback_with_retry(int port, int max_attempts)
 {
-	/* A. httpd: invalid docroot exits worker thread cleanly; valid docroot serves & stops twice */
+	int cfd = -1;
+	for (int i = 0; i < max_attempts && cfd < 0; i++) {
+		cfd = tcp_connect_loopback(port);
+		if (cfd < 0)
+			usleep(25000);
+	}
+	return cfd;
+}
+
+static void verify_tcp_redir_loopback_bind(int redir_port)
+{
+	/* On Linux, verify tcp_redir bound 127.0.0.1 (0100007F) rather than 0.0.0.0 */
+	FILE *ptcp = fopen("/proc/net/tcp", "r");
+	if (!ptcp)
+		return;
+	char needle_lo[32], needle_any[32], line[256];
+	snprintf(needle_lo, sizeof(needle_lo), "0100007F:%04X 00000000:0000 0A",
+		 (unsigned)redir_port);
+	snprintf(needle_any, sizeof(needle_any), "00000000:%04X 00000000:0000 0A",
+		 (unsigned)redir_port);
+	int saw_lo = 0, saw_any = 0;
+	while (fgets(line, sizeof(line), ptcp)) {
+		if (strstr(line, needle_lo)) saw_lo = 1;
+		if (strstr(line, needle_any)) saw_any = 1;
+	}
+	fclose(ptcp);
+	assert(saw_lo == 1 && saw_any == 0);
+}
+
+static void verify_httpd_reload_cycles(void)
+{
 	char dir1[128];
 	snprintf(dir1, sizeof(dir1), "/tmp/xfrpc_httpd_%d", getpid());
 	mkdir(dir1, 0755);
@@ -1674,11 +1704,7 @@ static void test_httpd_and_tcp_redir_reload(void)
 		ps.local_port = hport;
 		ps.s_root_dir = dir1;
 		start_httpd_service(&ps);
-		int cfd = -1;
-		for (int i = 0; i < 30 && cfd < 0; i++) {
-			cfd = tcp_connect_loopback(hport);
-			if (cfd < 0) usleep(25000);
-		}
+		int cfd = connect_loopback_with_retry(hport, 30);
 		assert(cfd >= 0);
 		const char *req = "GET /index.html HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
 		send(cfd, req, strlen(req), 0);
@@ -1690,8 +1716,10 @@ static void test_httpd_and_tcp_redir_reload(void)
 	}
 	unlink(idx);
 	rmdir(dir1);
+}
 
-	/* B. tcp_redir: start, echo via getaddrinfo, stop via self-pipe + join, repeat */
+static void verify_tcp_redir_reload_cycles(void)
+{
 	for (int cycle = 0; cycle < 2; cycle++) {
 		int backend_port = alloc_port_af(AF_INET);
 		int redir_port = alloc_port_af(AF_INET);
@@ -1710,7 +1738,7 @@ static void test_httpd_and_tcp_redir_reload(void)
 
 		char ini[160];
 		snprintf(ini, sizeof(ini), "/tmp/xfrpc_redir_%d.ini", getpid());
-		f = fopen(ini, "w");
+		FILE *f = fopen(ini, "w");
 		assert(f != NULL);
 		fprintf(f,
 			"[common]\nserver_addr = localhost\nserver_port = 20900\n"
@@ -1726,28 +1754,9 @@ static void test_httpd_and_tcp_redir_reload(void)
 		struct proxy_service *rps = get_proxy_service(pname);
 		assert(rps != NULL);
 		start_tcp_redir_service(rps);
-		int cfd = -1;
-		for (int i = 0; i < 30 && cfd < 0; i++) {
-			cfd = tcp_connect_loopback(redir_port);
-			if (cfd < 0) usleep(25000);
-		}
+		int cfd = connect_loopback_with_retry(redir_port, 30);
 		assert(cfd >= 0);
-		/* On Linux, verify tcp_redir bound 127.0.0.1 (0100007F) rather than 0.0.0.0 */
-		FILE *ptcp = fopen("/proc/net/tcp", "r");
-		if (ptcp) {
-			char needle_lo[32], needle_any[32], line[256];
-			snprintf(needle_lo, sizeof(needle_lo), "0100007F:%04X 00000000:0000 0A",
-				 (unsigned)redir_port);
-			snprintf(needle_any, sizeof(needle_any), "00000000:%04X 00000000:0000 0A",
-				 (unsigned)redir_port);
-			int saw_lo = 0, saw_any = 0;
-			while (fgets(line, sizeof(line), ptcp)) {
-				if (strstr(line, needle_lo)) saw_lo = 1;
-				if (strstr(line, needle_any)) saw_any = 1;
-			}
-			fclose(ptcp);
-			assert(saw_lo == 1 && saw_any == 0);
-		}
+		verify_tcp_redir_loopback_bind(redir_port);
 		send(cfd, "redir-ping", 10, 0);
 		char ebuf[32] = {0};
 		ssize_t en = recv(cfd, ebuf, sizeof(ebuf), 0);
@@ -1760,6 +1769,15 @@ static void test_httpd_and_tcp_redir_reload(void)
 		free_all_proxy_services();
 		free_common_config();
 	}
+}
+
+static void test_httpd_and_tcp_redir_reload(void)
+{
+	/* A. httpd: invalid docroot exits worker thread cleanly; valid docroot serves & stops twice */
+	verify_httpd_reload_cycles();
+
+	/* B. tcp_redir: start, echo via getaddrinfo, stop via self-pipe + join, repeat */
+	verify_tcp_redir_reload_cycles();
 
 	printf("PASS: test_httpd_and_tcp_redir_reload\n");
 }

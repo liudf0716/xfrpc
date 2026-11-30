@@ -244,72 +244,110 @@ void https2http_client_cleanup(struct proxy_client *client)
 	}
 }
 
-static char *rewrite_http_host(const char *req, size_t req_len, const char *new_host, size_t *out_len)
+static const char *find_http_header_end(const char *req, size_t req_len)
 {
-	if (!req || !new_host || !*new_host || !out_len)
-		return NULL;
-	const char *hdr_end = NULL;
 	for (size_t i = 0; i + 4 <= req_len; i++) {
 		if (req[i] == '\0')
 			return NULL;
-		if (req[i] == '\r' && req[i + 1] == '\n' &&
-		    req[i + 2] == '\r' && req[i + 3] == '\n') {
-			hdr_end = req + i;
-			break;
-		}
+		if (memcmp(req + i, "\r\n\r\n", 4) == 0)
+			return req + i;
 	}
-	if (!hdr_end)
-		return NULL;
+	return NULL;
+}
 
-	size_t hdr_len = (size_t)(hdr_end - req) + 4;
-	if (memchr(req, '\0', hdr_len) != NULL)
-		return NULL;
+static int is_nonempty_upgrade_header(const char *line, const char *line_end)
+{
+	if (strncasecmp(line, "Upgrade:", 8) != 0)
+		return 0;
+	const char *uv = line + 8;
+	while (uv < line_end && (*uv == ' ' || *uv == '\t'))
+		uv++;
+	return uv < line_end;
+}
 
-	size_t max_buf_len = req_len + strlen(new_host) + 128;
-	char *buf = malloc(max_buf_len);
-	if (!buf) return NULL;
+static int append_host_header(char **out, const char *buf_end, const char *new_host)
+{
+	size_t rem = (size_t)(buf_end - *out);
+	int n = snprintf(*out, rem, "Host: %s\r\n", new_host);
+	if (n < 0 || (size_t)n >= rem)
+		return -1;
+	*out += n;
+	return 0;
+}
 
-	char *out = buf;
+static int process_http_header_line(const char *p, const char *line_end,
+				    const char *new_host, char **out,
+				    const char *buf_end, int *host_replaced,
+				    int *has_upgrade)
+{
+	if (strncasecmp(p, "Host:", 5) == 0) {
+		if (*host_replaced)
+			return 0;
+		*host_replaced = 1;
+		return append_host_header(out, buf_end, new_host);
+	}
+	if (strncasecmp(p, "Connection:", 11) == 0)
+		return 0;
+	if (is_nonempty_upgrade_header(p, line_end))
+		*has_upgrade = 1;
+
+	size_t line_len = (size_t)(line_end - p) + 2;
+	if ((size_t)(buf_end - *out) < line_len)
+		return -1;
+	memcpy(*out, p, line_len);
+	*out += line_len;
+	return 0;
+}
+
+static int copy_rewritten_headers(const char *req, const char *hdr_end,
+				  const char *new_host, char **out,
+				  const char *buf_end)
+{
 	const char *p = req;
 	int host_replaced = 0;
 	int has_upgrade = 0;
 
 	while (p < hdr_end) {
 		const char *line_end = strstr(p, "\r\n");
-		if (!line_end || line_end > hdr_end) break;
-
-		if (strncasecmp(p, "Host:", 5) == 0) {
-			if (!host_replaced) {
-				out += sprintf(out, "Host: %s\r\n", new_host);
-				host_replaced = 1;
-			}
-			/* Skip duplicate Host headers to avoid header smuggling & heap growth */
-		} else if (strncasecmp(p, "Connection:", 11) == 0) {
-			/* Strip client Connection header; normalized below */
-		} else {
-			if (strncasecmp(p, "Upgrade:", 8) == 0) {
-				const char *uv = p + 8;
-				while (uv < line_end && (*uv == ' ' || *uv == '\t'))
-					uv++;
-				if (uv < line_end)
-					has_upgrade = 1;
-			}
-			size_t line_len = (size_t)(line_end - p) + 2;
-			memcpy(out, p, line_len);
-			out += line_len;
-		}
+		if (!line_end || line_end > hdr_end)
+			break;
+		if (process_http_header_line(p, line_end, new_host, out, buf_end,
+					     &host_replaced, &has_upgrade) != 0)
+			return -1;
 		p = line_end + 2;
 	}
 
-	if (!host_replaced) {
-		out += sprintf(out, "Host: %s\r\n", new_host);
-	}
-	if (has_upgrade) {
-		memcpy(out, "Connection: Upgrade\r\n\r\n", 23);
-		out += 23;
-	} else {
-		memcpy(out, "Connection: close\r\n\r\n", 21);
-		out += 21;
+	if (!host_replaced && append_host_header(out, buf_end, new_host) != 0)
+		return -1;
+
+	const char *conn_hdr = has_upgrade ? "Connection: Upgrade\r\n\r\n" : "Connection: close\r\n\r\n";
+	size_t conn_len = strlen(conn_hdr);
+	if ((size_t)(buf_end - *out) < conn_len)
+		return -1;
+	memcpy(*out, conn_hdr, conn_len);
+	*out += conn_len;
+	return 0;
+}
+
+static char *rewrite_http_host(const char *req, size_t req_len, const char *new_host, size_t *out_len)
+{
+	if (!req || !new_host || !*new_host || !out_len)
+		return NULL;
+	const char *hdr_end = find_http_header_end(req, req_len);
+	if (!hdr_end)
+		return NULL;
+
+	size_t hdr_len = (size_t)(hdr_end - req) + 4;
+	size_t max_buf_len = req_len + strlen(new_host) + 128;
+	char *buf = malloc(max_buf_len);
+	if (!buf)
+		return NULL;
+
+	char *out = buf;
+	const char *buf_end = buf + max_buf_len;
+	if (copy_rewritten_headers(req, hdr_end, new_host, &out, buf_end) != 0) {
+		free(buf);
+		return NULL;
 	}
 
 	size_t body_len = req_len - hdr_len;

@@ -177,6 +177,64 @@ static const char *default_stun_servers[] = {
 	NULL
 };
 
+static struct xtcp_client_stun_cache *xtcp_find_stun_cache(const char *proxy_name)
+{
+	for (int i = 0; i < client_stun_cache_count; i++) {
+		if (strcmp(client_stun_cache[i].proxy_name, proxy_name) == 0)
+			return &client_stun_cache[i];
+	}
+	return NULL;
+}
+
+static void xtcp_fill_cmsg_mapped_addrs(struct nathole_client_msg *cmsg,
+					struct xtcp_client_stun_cache *cache)
+{
+	if (cache->mapped_addrs_count <= 0)
+		return;
+	cmsg->mapped_addrs = calloc(cache->mapped_addrs_count, sizeof(char *));
+	if (!cmsg->mapped_addrs)
+		return;
+	cmsg->mapped_addrs_count = cache->mapped_addrs_count;
+	for (int i = 0; i < cache->mapped_addrs_count; i++)
+		cmsg->mapped_addrs[i] = cache->mapped_addrs[i];
+}
+
+static int xtcp_fill_cmsg_assisted_addrs(struct nathole_client_msg *cmsg,
+					 const struct xtcp_client_stun_cache *cache)
+{
+	if (cache->local_ips_count <= 0)
+		return 0;
+	cmsg->assisted_addrs = calloc(cache->local_ips_count, sizeof(char *));
+	if (!cmsg->assisted_addrs)
+		return 0;
+
+	int actual = 0;
+	for (int i = 0; i < cache->local_ips_count; i++) {
+		char addr_buf[144];
+		if (cache->local_addr[0] != '\0')
+			snprintf(addr_buf, sizeof(addr_buf), "%s:%s",
+				 cache->local_ips[i], cache->local_addr);
+		else
+			snprintf(addr_buf, sizeof(addr_buf), "%s",
+				 cache->local_ips[i]);
+		cmsg->assisted_addrs[actual] = strdup(addr_buf);
+		if (cmsg->assisted_addrs[actual])
+			actual++;
+	}
+	cmsg->assisted_addrs_count = actual;
+	return 1;
+}
+
+static void xtcp_free_cmsg_addrs(struct nathole_client_msg *cmsg, int free_assisted_strs)
+{
+	free(cmsg->mapped_addrs);
+	if (free_assisted_strs && cmsg->assisted_addrs) {
+		for (int i = 0; i < cmsg->assisted_addrs_count; i++)
+			free(cmsg->assisted_addrs[i]);
+	}
+	free(cmsg->assisted_addrs);
+}
+
 /* ---- Send NatHoleClient to server ---- */
 static int send_nathole_client(struct xtcp_client_session *sess)
 {
@@ -187,61 +245,18 @@ static int send_nathole_client(struct xtcp_client_session *sess)
 	cmsg.sid = sess->sid[0] ? sess->sid : NULL;
 
 	/* Fill STUN results */
-	struct xtcp_client_stun_cache *cache = NULL;
-	for (int i = 0; i < client_stun_cache_count; i++) {
-		if (strcmp(client_stun_cache[i].proxy_name,
-			   sess->ps->proxy_name) == 0) {
-			cache = &client_stun_cache[i];
-			break;
-		}
-	}
-
+	struct xtcp_client_stun_cache *cache = xtcp_find_stun_cache(sess->ps->proxy_name);
 	int free_assisted_strs = 0;
 	if (cache && cache->valid) {
-		if (cache->mapped_addrs_count > 0) {
-			cmsg.mapped_addrs_count = cache->mapped_addrs_count;
-			cmsg.mapped_addrs = calloc(cache->mapped_addrs_count, sizeof(char *));
-			if (cmsg.mapped_addrs) {
-				for (int i = 0; i < cache->mapped_addrs_count; i++)
-					cmsg.mapped_addrs[i] = cache->mapped_addrs[i];
-			} else {
-				cmsg.mapped_addrs_count = 0;
-			}
-		}
-
-		if (cache->local_ips_count > 0) {
-			cmsg.assisted_addrs = calloc(cache->local_ips_count, sizeof(char *));
-			if (cmsg.assisted_addrs) {
-				free_assisted_strs = 1;
-				int actual = 0;
-				for (int i = 0; i < cache->local_ips_count; i++) {
-					char addr_buf[144];
-					if (cache->local_addr[0] != '\0')
-						snprintf(addr_buf, sizeof(addr_buf), "%s:%s",
-							 cache->local_ips[i], cache->local_addr);
-					else
-						snprintf(addr_buf, sizeof(addr_buf), "%s",
-							 cache->local_ips[i]);
-					cmsg.assisted_addrs[actual] = strdup(addr_buf);
-					if (cmsg.assisted_addrs[actual])
-						actual++;
-				}
-				cmsg.assisted_addrs_count = actual;
-			}
-		}
+		xtcp_fill_cmsg_mapped_addrs(&cmsg, cache);
+		free_assisted_strs = xtcp_fill_cmsg_assisted_addrs(&cmsg, cache);
 		if (cache->udp_fd < 0)
 			cache->valid = 0;
 	}
 
 	char *json_str = NULL;
 	int json_len = nathole_client_marshal(&cmsg, &json_str);
-
-	free(cmsg.mapped_addrs);
-	if (free_assisted_strs && cmsg.assisted_addrs) {
-		for (int i = 0; i < cmsg.assisted_addrs_count; i++)
-			free(cmsg.assisted_addrs[i]);
-	}
-	free(cmsg.assisted_addrs);
+	xtcp_free_cmsg_addrs(&cmsg, free_assisted_strs);
 
 	if (json_len == 0 || !json_str) {
 		debug(LOG_ERR, "XTCP-CLIENT: failed to marshal NatHoleClient");

@@ -39,53 +39,62 @@
 
 static struct proxy_client 	*all_pc = NULL;
 
+static void xfrp_worker_drain_input(struct bufferevent *bev, struct proxy_client *client) {
+	if (!client->local_proxy_bev)
+		return;
+	struct evbuffer *in = bufferevent_get_input(bev);
+	if (!in || evbuffer_get_length(in) == 0)
+		return;
+	if (!client->use_encryption && !client->use_compression) {
+		bufferevent_write_buffer(client->local_proxy_bev, in);
+		return;
+	}
+	struct evbuffer *processed = evbuffer_new();
+	if (!processed)
+		return;
+	proxy_crypto_decode_evbuffer(client, in, processed);
+	bufferevent_write_buffer(client->local_proxy_bev, processed);
+	evbuffer_free(processed);
+}
+
+static void xfrp_worker_flush_local(struct bufferevent *local_bev) {
+	if (!local_bev)
+		return;
+	if (bufferevent_openssl_get_ssl(local_bev)) {
+		bufferevent_flush(local_bev, EV_WRITE, BEV_FLUSH);
+		return;
+	}
+	struct evbuffer *out = bufferevent_get_output(local_bev);
+	int local_fd = bufferevent_getfd(local_bev);
+	if (local_fd < 0 || !out)
+		return;
+	while (evbuffer_get_length(out) > 0) {
+		if (evbuffer_write(out, local_fd) <= 0)
+			break;
+	}
+}
+
 /**
  * @brief Event callback for worker connection events
  */
 static void xfrp_worker_event_cb(struct bufferevent *bev, short what, void *ctx) {
 	struct proxy_client *client = (struct proxy_client *)ctx;
-	if (what & (BEV_EVENT_EOF|BEV_EVENT_ERROR)) {
-		debug(LOG_DEBUG, "Working connection closed");
-		if (client) {
-			uint32_t sid = client->stream_id;
-			if (client->local_proxy_bev && bufferevent_get_input(bev)) {
-				struct evbuffer *in = bufferevent_get_input(bev);
-				if (evbuffer_get_length(in) > 0) {
-					if (client->use_encryption || client->use_compression) {
-						struct evbuffer *processed = evbuffer_new();
-						if (processed) {
-							proxy_crypto_decode_evbuffer(client, in, processed);
-							bufferevent_write_buffer(client->local_proxy_bev, processed);
-							evbuffer_free(processed);
-						}
-					} else {
-						bufferevent_write_buffer(client->local_proxy_bev, in);
-					}
-				}
-			}
-			if (client->local_proxy_bev) {
-				SSL *local_ssl = bufferevent_openssl_get_ssl(client->local_proxy_bev);
-				if (local_ssl) {
-					bufferevent_flush(client->local_proxy_bev, EV_WRITE, BEV_FLUSH);
-				} else {
-					struct evbuffer *out = bufferevent_get_output(client->local_proxy_bev);
-					int local_fd = bufferevent_getfd(client->local_proxy_bev);
-					if (local_fd >= 0 && out) {
-						while (evbuffer_get_length(out) > 0) {
-							int n = evbuffer_write(out, local_fd);
-							if (n <= 0) break;
-						}
-					}
-				}
-			}
-			if (client->ctl_bev == bev)
-				client->ctl_bev = NULL;
-			bufferevent_free(bev);
-			del_proxy_client_by_stream_id(sid);
-		} else {
-			bufferevent_free(bev);
-		}
+	if (!(what & (BEV_EVENT_EOF | BEV_EVENT_ERROR)))
+		return;
+
+	debug(LOG_DEBUG, "Working connection closed");
+	if (!client) {
+		bufferevent_free(bev);
+		return;
 	}
+
+	uint32_t sid = client->stream_id;
+	xfrp_worker_drain_input(bev, client);
+	xfrp_worker_flush_local(client->local_proxy_bev);
+	if (client->ctl_bev == bev)
+		client->ctl_bev = NULL;
+	bufferevent_free(bev);
+	del_proxy_client_by_stream_id(sid);
 }
 
 /**

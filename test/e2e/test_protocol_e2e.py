@@ -6,10 +6,12 @@ using ephemeral ports in 21000-21999.
 """
 
 import base64
+import contextlib
 import ctypes
 import ctypes.util
 import hashlib
 import hmac
+import http.client
 import http.server
 import json
 import os
@@ -23,10 +25,10 @@ import sys
 import tempfile
 import threading
 import time
-import urllib.request
 from pathlib import Path
 
-XFRPC_BIN = Path(os.environ.get("XFRPC_BIN", "/tmp/build-xfrpc/xfrpc"))
+DEFAULT_XFRPC_BIN = Path(tempfile.gettempdir()) / "build-xfrpc" / "xfrpc"
+XFRPC_BIN = Path(os.environ.get("XFRPC_BIN", str(DEFAULT_XFRPC_BIN)))
 CERTS_DIR = Path(__file__).resolve().parent / "certs"
 
 WIRE_V2_MAGIC = b"FRP\x00\x02\r\n"
@@ -55,16 +57,12 @@ def alloc_port(family=socket.AF_INET):
         _PORT_CURSOR += 1
         if _PORT_CURSOR > 21999:
             _PORT_CURSOR = 21000
-        s = socket.socket(family, socket.SOCK_STREAM)
-        try:
+        with socket.socket(family, socket.SOCK_STREAM) as s:
             s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             addr = ("127.0.0.1", p) if family == socket.AF_INET else ("::1", p)
-            s.bind(addr)
-            return p
-        except OSError:
-            pass
-        finally:
-            s.close()
+            with contextlib.suppress(OSError):
+                s.bind(addr)
+                return p
     raise RuntimeError("No ephemeral port available in 21000-21999")
 
 
@@ -75,15 +73,34 @@ def alloc_udp_port():
         _PORT_CURSOR += 1
         if _PORT_CURSOR > 21999:
             _PORT_CURSOR = 21000
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        try:
-            s.bind(("127.0.0.1", p))
-            return p
-        except OSError:
-            pass
-        finally:
-            s.close()
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            with contextlib.suppress(OSError):
+                s.bind(("127.0.0.1", p))
+                return p
     raise RuntimeError("No ephemeral UDP port available")
+
+
+def http_get_local(port: int, path: str, timeout: float = 3.0) -> bytes:
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+    try:
+        conn.request("GET", path)
+        resp = conn.getresponse()
+        assert resp.status == 200, f"Unexpected HTTP status {resp.status} for {path}"
+        return resp.read()
+    finally:
+        conn.close()
+
+
+def http_post_json_local(port: int, path: str, payload: dict, timeout: float = 3.0) -> str:
+    body = json.dumps(payload).encode("utf-8")
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+    try:
+        conn.request("POST", path, body=body, headers={"Content-Type": "application/json"})
+        resp = conn.getresponse()
+        assert resp.status == 200, f"Unexpected HTTP status {resp.status} for POST {path}"
+        return resp.read().decode("utf-8")
+    finally:
+        conn.close()
 
 
 def wait_port(host, port, timeout=5.0):
@@ -321,6 +338,227 @@ def stop_xfrpc_clean(proc, timeout=5.0):
     return out
 
 
+class _OkHTTPHandler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Length", "11")
+        self.end_headers()
+        self.wfile.write(b"httpproxyok")
+
+    def log_message(self, *args):
+        return
+
+
+class MockFrpsV2Mux:
+    def __init__(self, conn: socket.socket, token: str):
+        self.conn = conn
+        self.token = token
+        self.sid = 1
+        self.plain_rx = bytearray()
+        self.stream_rx = {}
+        self.stream_done = {}
+        self.work_sids = []
+        self.c2s = b""
+        self.s2c = b""
+        self.rx_buf = bytearray()
+        self.rx_nonce = None
+        self.rx_stream_nonce = None
+        self.tx_nonce = bytearray(os.urandom(12))
+        self.tx_stream_nonce = bytes(self.tx_nonce)
+        self.tx_hdr_sent = False
+
+    def pump_mux(self):
+        _, mt, fl, s_id, length, data = read_tmux(self.conn)
+        if mt == 2:  # PING -> reply PONG
+            self.conn.sendall(encode_tmux(2, 2, length, b""))
+            return None
+        if s_id != self.sid and (fl & 1) and s_id not in self.stream_rx:
+            self.stream_rx[s_id] = bytearray()
+            self.work_sids.append(s_id)
+        if mt == 0:
+            buf = self.stream_rx.setdefault(s_id, bytearray())
+            if length > 0:
+                buf.extend(data)
+        if fl & 12:  # FIN (4) or RST (8) on DATA or WINDOW_UPDATE
+            self.stream_done[s_id] = fl
+        return s_id
+
+    def recv_mux_bytes(self, target_sid=None) -> bytes:
+        target = self.sid if target_sid is None else target_sid
+        while True:
+            buf = self.stream_rx.get(target)
+            if buf:
+                out = bytes(buf)
+                buf.clear()
+                return out
+            self.pump_mux()
+
+    def read_plain_v2_frame(self):
+        while len(self.plain_rx) < 8:
+            self.plain_rx.extend(self.recv_mux_bytes(self.sid))
+        ft, _, flen = struct.unpack(">HHI", self.plain_rx[:8])
+        while len(self.plain_rx) < 8 + flen:
+            self.plain_rx.extend(self.recv_mux_bytes(self.sid))
+        payload = bytes(self.plain_rx[8:8 + flen])
+        del self.plain_rx[:8 + flen]
+        return ft, payload
+
+    def handshake(self):
+        _, _, flags, sid, length, data = read_tmux(self.conn)
+        assert flags & 1  # SYN
+        if length == 0:
+            _, _, flags, sid, length, data = read_tmux(self.conn)
+        assert data.startswith(WIRE_V2_MAGIC), f"got {data[:16]!r}"
+        self.sid = sid
+        self.plain_rx = bytearray(data[len(WIRE_V2_MAGIC):])
+
+        ft, ch_json = self.read_plain_v2_frame()
+        assert ft == WIRE_V2_FRAME_CLIENT_HELLO
+
+        sh_obj = {"version": "2", "selected": {"crypto": {"algorithm": "aes-256-gcm"}}}
+        sh_json = json.dumps(sh_obj).encode("utf-8")
+        sh_frame = encode_v2_frame(WIRE_V2_FRAME_SERVER_HELLO, sh_json)
+        self.conn.sendall(encode_tmux(0, 2, self.sid, sh_frame))
+
+        tr = v2_transcript_hash(ch_json, sh_json)
+        self.c2s = hkdf_sha256_32(
+            self.token.encode(), tr,
+            b"frp wire v2 control aead aes-256-gcm client-to-server",
+        )
+        self.s2c = hkdf_sha256_32(
+            self.token.encode(), tr,
+            b"frp wire v2 control aead aes-256-gcm server-to-client",
+        )
+
+        ft_login, login_pl = self.read_plain_v2_frame()
+        assert ft_login == WIRE_V2_FRAME_MESSAGE
+        tid_login = struct.unpack(">H", login_pl[:2])[0]
+        assert V2_TYPES[tid_login] == "o"
+        self.conn.sendall(
+            encode_tmux(0, 0, self.sid, encode_v2_msg("1", {"version": "0.72.0", "run_id": "v2run", "error": ""}))
+        )
+        self.rx_buf = bytearray(self.plain_rx)
+
+    def _ensure_rx_nonce(self):
+        if self.rx_nonce is not None:
+            return
+        while len(self.rx_buf) < 12:
+            self.rx_buf.extend(self.recv_mux_bytes(self.sid))
+        self.rx_stream_nonce = bytes(self.rx_buf[:12])
+        self.rx_nonce = bytearray(self.rx_stream_nonce)
+        del self.rx_buf[:12]
+
+    def read_v2_ctrl_msg(self):
+        self._ensure_rx_nonce()
+        while len(self.rx_buf) < 4:
+            self.rx_buf.extend(self.recv_mux_bytes(self.sid))
+        clen = struct.unpack(">I", self.rx_buf[:4])[0]
+        while len(self.rx_buf) < 4 + clen:
+            self.rx_buf.extend(self.recv_mux_bytes(self.sid))
+        aad = self.rx_stream_nonce + bytes(self.rx_buf[:4])
+        pt = gcm_open(self.c2s, bytes(self.rx_nonce), aad, bytes(self.rx_buf[4:4 + clen]))
+        del self.rx_buf[:4 + clen]
+        inc_nonce(self.rx_nonce)
+        _, _, plen2 = struct.unpack(">HHI", pt[:8])
+        tid = struct.unpack(">H", pt[8:10])[0]
+        return V2_TYPES[tid], json.loads(pt[10:8 + plen2].decode("utf-8"))
+
+    def send_v2_ctrl_msg(self, mtype: str, obj: dict):
+        plain = encode_v2_msg(mtype, obj)
+        prefix = b"" if self.tx_hdr_sent else self.tx_stream_nonce
+        self.tx_hdr_sent = True
+        hdr = struct.pack(">I", len(plain) + 16)
+        ct = gcm_seal(self.s2c, bytes(self.tx_nonce), self.tx_stream_nonce + hdr, plain)
+        inc_nonce(self.tx_nonce)
+        self.conn.sendall(encode_tmux(0, 0, self.sid, prefix + hdr + ct))
+
+    def acquire_work_stream(self) -> int:
+        if not self.work_sids:
+            self.send_v2_ctrl_msg("r", {})
+        while not self.work_sids:
+            self.pump_mux()
+        wsid = self.work_sids.pop(0)
+        wbuf = self.stream_rx[wsid]
+        need_magic = len(WIRE_V2_MAGIC)
+        while len(wbuf) < need_magic + 8:
+            self.pump_mux()
+        if bytes(wbuf[:need_magic]) == WIRE_V2_MAGIC:
+            del wbuf[:need_magic]
+        while len(wbuf) < 8:
+            self.pump_mux()
+        ft_w, _, plen_w = struct.unpack(">HHI", wbuf[:8])
+        while len(wbuf) < 8 + plen_w:
+            self.pump_mux()
+        assert ft_w == WIRE_V2_FRAME_MESSAGE
+        tid_w = struct.unpack(">H", wbuf[8:10])[0]
+        assert V2_TYPES[tid_w] == "w"
+        del wbuf[:8 + plen_w]
+        return wsid
+
+    def open_work(self, proxy_name: str, tail_bytes: bytes = b"") -> bytes:
+        wsid = self.acquire_work_stream()
+        swc = encode_v2_msg("s", {
+            "proxy_name": proxy_name,
+            "src_addr": "127.0.0.1",
+            "dst_addr": "127.0.0.1",
+            "src_port": 11111,
+            "dst_port": 80,
+            "error": "",
+        })
+        self.conn.sendall(encode_tmux(0, 2, wsid, WIRE_V2_MAGIC + swc + tail_bytes))
+        resp = bytearray()
+        while True:
+            if self.stream_rx.get(wsid):
+                resp.extend(self.stream_rx[wsid])
+                self.stream_rx[wsid].clear()
+            if self.stream_done.get(wsid):
+                break
+            self.pump_mux()
+        return bytes(resp)
+
+
+def run_mock_frps_v2(srv: socket.socket, token: str, http_be_port: int, results: dict):
+    conn, _ = srv.accept()
+    conn.settimeout(8.0)
+    try:
+        mux = MockFrpsV2Mux(conn, token)
+        mux.handshake()
+        mux.send_v2_ctrl_msg("r", {})
+
+        proxies_seen = []
+        for _ in range(2):
+            mt, pr = mux.read_v2_ctrl_msg()
+            assert mt == "p"
+            proxies_seen.append(pr["proxy_name"])
+            mux.send_v2_ctrl_msg("2", {
+                "run_id": "v2run",
+                "proxy_name": pr["proxy_name"],
+                "error": "",
+                "remote_port": 0,
+            })
+        results["proxies"] = sorted(proxies_seen)
+
+        results["sf_tail"] = mux.open_work("sf", b"GET /files/hello.txt HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        results["sf_trav"] = mux.open_work("sf", b"GET /files/../pub_evil/secret.txt HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        results["sf_dir"] = mux.open_work("sf", b"GET /files/ HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        results["hp_407"] = mux.open_work(
+            "hp",
+            f"GET http://127.0.0.1:{http_be_port}/ HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".encode(),
+        )
+        cred = base64.b64encode(b"u1:p1").decode()
+        results["hp_ok"] = mux.open_work(
+            "hp",
+            (
+                f"GET http://127.0.0.1:{http_be_port}/ HTTP/1.1\r\n"
+                f"Host: 127.0.0.1\r\nProxy-Authorization: Basic {cred}\r\n\r\n"
+            ).encode(),
+        )
+        results["done"] = True
+        time.sleep(0.2)
+    finally:
+        conn.close()
+
+
 # ============================================================================
 # E2E 1: Wire v2 + AEAD + TCPMux + StartWorkConn data_tail + static_file & http_proxy
 #        Covers , /, # ============================================================================
@@ -336,17 +574,8 @@ def test_e2e_v2_std_plugins_tail_and_tcpmux():
         (pub / "<img src=x onerror=alert(1)>.txt").write_text("xss")
         (pub_evil / "secret.txt").write_text("TOP_SECRET_LEAK")
 
-        # HTTP backend for http_proxy test
         http_be_port = alloc_port()
-        class OkHandler(http.server.BaseHTTPRequestHandler):
-            def do_GET(self):
-                self.send_response(200)
-                self.send_header("Content-Length", "11")
-                self.end_headers()
-                self.wfile.write(b"httpproxyok")
-            def log_message(self, *args):
-                pass
-        http_srv = http.server.ThreadingHTTPServer(("127.0.0.1", http_be_port), OkHandler)
+        http_srv = http.server.ThreadingHTTPServer(("127.0.0.1", http_be_port), _OkHTTPHandler)
         threading.Thread(target=http_srv.serve_forever, daemon=True).start()
 
         conf = Path(tmpdir) / "xfrpc.toml"
@@ -372,187 +601,11 @@ def test_e2e_v2_std_plugins_tail_and_tcpmux():
         srv.settimeout(8.0)
 
         results = {}
-
-        def mock_frps():
-            c, _ = srv.accept()
-            c.settimeout(8.0)
-            # Read yamux SYN for control stream (sid=1), which carries WIRE_V2_MAGIC + ClientHello + Login
-            ver, mtype, flags, sid, length, data = read_tmux(c)
-            assert flags & 1  # SYN
-            if length == 0:
-                _, mtype, flags, sid, length, data = read_tmux(c)
-            assert data.startswith(WIRE_V2_MAGIC), f"got {data[:16]!r}"
-            plain_rx = bytearray(data[len(WIRE_V2_MAGIC):])
-
-            stream_rx = {}
-            stream_done = {}
-            work_sids = []
-
-            def pump_mux():
-                _, mt, fl, s_id, l, d = read_tmux(c)
-                if mt == 2:  # PING -> reply PONG
-                    c.sendall(encode_tmux(2, 2, l, b""))
-                    return None
-                if s_id != sid and (fl & 1) and s_id not in stream_rx:
-                    stream_rx[s_id] = bytearray()
-                    work_sids.append(s_id)
-                if mt == 0:
-                    buf = stream_rx.setdefault(s_id, bytearray())
-                    if l > 0:
-                        buf.extend(d)
-                if fl & 12:  # FIN (4) or RST (8) on DATA or WINDOW_UPDATE
-                    stream_done[s_id] = fl
-                return s_id
-
-            def recv_mux_bytes(target_sid=None):
-                target = sid if target_sid is None else target_sid
-                while True:
-                    buf = stream_rx.get(target)
-                    if buf:
-                        out = bytes(buf)
-                        buf.clear()
-                        return out
-                    pump_mux()
-
-            def read_plain_v2_frame():
-                while len(plain_rx) < 8:
-                    plain_rx.extend(recv_mux_bytes(sid))
-                ft, _, flen = struct.unpack(">HHI", plain_rx[:8])
-                while len(plain_rx) < 8 + flen:
-                    plain_rx.extend(recv_mux_bytes(sid))
-                payload = bytes(plain_rx[8:8+flen])
-                del plain_rx[:8+flen]
-                return ft, payload
-
-            ft, ch_json = read_plain_v2_frame()
-            assert ft == WIRE_V2_FRAME_CLIENT_HELLO
-
-            sh_obj = {"version": "2", "selected": {"crypto": {"algorithm": "aes-256-gcm"}}}
-            sh_json = json.dumps(sh_obj).encode("utf-8")
-            sh_frame = encode_v2_frame(WIRE_V2_FRAME_SERVER_HELLO, sh_json)
-            c.sendall(encode_tmux(0, 2, sid, sh_frame))  # ACK + ServerHello (plaintext)
-
-            tr = v2_transcript_hash(ch_json, sh_json)
-            c2s = hkdf_sha256_32(token.encode(), tr, b"frp wire v2 control aead aes-256-gcm client-to-server")
-            s2c = hkdf_sha256_32(token.encode(), tr, b"frp wire v2 control aead aes-256-gcm server-to-client")
-
-            # Login was sent in plaintext alongside ClientHello before ServerHello
-            ft_login, login_pl = read_plain_v2_frame()
-            assert ft_login == WIRE_V2_FRAME_MESSAGE
-            tid_login = struct.unpack(">H", login_pl[:2])[0]
-            assert V2_TYPES[tid_login] == "o"
-            # LoginResp is also consumed before xfrpc flips v2_aead_ready = 1
-            c.sendall(encode_tmux(0, 0, sid, encode_v2_msg("1", {"version": "0.72.0", "run_id": "v2run", "error": ""})))
-
-            rx_buf = bytearray(plain_rx)
-            rx_nonce = None
-            rx_stream_nonce = None
-            tx_nonce = bytearray(os.urandom(12))
-            tx_stream_nonce = bytes(tx_nonce)
-            tx_hdr_sent = False
-
-            def read_v2_ctrl_msg():
-                nonlocal rx_nonce, rx_stream_nonce
-                while True:
-                    if rx_nonce is None:
-                        while len(rx_buf) < 12:
-                            rx_buf.extend(recv_mux_bytes(sid))
-                        rx_stream_nonce = bytes(rx_buf[:12])
-                        rx_nonce = bytearray(rx_stream_nonce)
-                        del rx_buf[:12]
-                    if len(rx_buf) >= 4:
-                        clen = struct.unpack(">I", rx_buf[:4])[0]
-                        if len(rx_buf) >= 4 + clen:
-                            aad = rx_stream_nonce + bytes(rx_buf[:4])
-                            pt = gcm_open(c2s, bytes(rx_nonce), aad, bytes(rx_buf[4:4+clen]))
-                            del rx_buf[:4+clen]
-                            inc_nonce(rx_nonce)
-                            # parse v2 frame inside pt
-                            ft2, _, plen2 = struct.unpack(">HHI", pt[:8])
-                            tid = struct.unpack(">H", pt[8:10])[0]
-                            j = json.loads(pt[10:8+plen2].decode("utf-8"))
-                            return V2_TYPES[tid], j
-                    rx_buf.extend(recv_mux_bytes(sid))
-
-            def send_v2_ctrl_msg(mtype, obj):
-                nonlocal tx_hdr_sent
-                plain = encode_v2_msg(mtype, obj)
-                prefix = b"" if tx_hdr_sent else tx_stream_nonce
-                tx_hdr_sent = True
-                hdr = struct.pack(">I", len(plain) + 16)
-                ct = gcm_seal(s2c, bytes(tx_nonce), tx_stream_nonce + hdr, plain)
-                inc_nonce(tx_nonce)
-                c.sendall(encode_tmux(0, 0, sid, prefix + hdr + ct))
-
-            # Trigger start_proxy_services() and initial work stream via ReqWorkConn
-            send_v2_ctrl_msg("r", {})
-
-            # 2. NewProxy x2 (sf and hp)
-            proxies_seen = []
-            for _ in range(2):
-                mt, pr = read_v2_ctrl_msg()
-                assert mt == "p"
-                proxies_seen.append(pr["proxy_name"])
-                send_v2_ctrl_msg("2", {"run_id": "v2run", "proxy_name": pr["proxy_name"], "error": "", "remote_port": 0})
-            results["proxies"] = sorted(proxies_seen)
-
-            def acquire_work_stream():
-                if not work_sids:
-                    send_v2_ctrl_msg("r", {})
-                while not work_sids:
-                    pump_mux()
-                wsid = work_sids.pop(0)
-                wbuf = stream_rx[wsid]
-                # Consume client's initial WIRE_V2_MAGIC + NewWorkConn frame
-                need_magic = len(WIRE_V2_MAGIC)
-                while len(wbuf) < need_magic + 8:
-                    pump_mux()
-                if bytes(wbuf[:need_magic]) == WIRE_V2_MAGIC:
-                    del wbuf[:need_magic]
-                while len(wbuf) < 8:
-                    pump_mux()
-                ft_w, _, plen_w = struct.unpack(">HHI", wbuf[:8])
-                while len(wbuf) < 8 + plen_w:
-                    pump_mux()
-                assert ft_w == WIRE_V2_FRAME_MESSAGE
-                tid_w = struct.unpack(">H", wbuf[8:10])[0]
-                assert V2_TYPES[tid_w] == "w"
-                del wbuf[:8+plen_w]
-                return wsid
-
-            def open_work(proxy_name: str, tail_bytes: bytes = b""):
-                wsid = acquire_work_stream()
-                swc = encode_v2_msg("s", {"proxy_name": proxy_name, "src_addr": "127.0.0.1", "dst_addr": "127.0.0.1", "src_port": 11111, "dst_port": 80, "error": ""})
-                c.sendall(encode_tmux(0, 2, wsid, WIRE_V2_MAGIC + swc + tail_bytes))
-                resp = bytearray()
-                while True:
-                    if stream_rx.get(wsid):
-                        resp.extend(stream_rx[wsid])
-                        stream_rx[wsid].clear()
-                    if stream_done.get(wsid):
-                        if stream_rx.get(wsid):
-                            resp.extend(stream_rx[wsid])
-                            stream_rx[wsid].clear()
-                        break
-                    pump_mux()
-                return bytes(resp)
-
-            # Test StartWorkConn + GET packed as data_tail!
-            results["sf_tail"] = open_work("sf", b"GET /files/hello.txt HTTP/1.1\r\nHost: localhost\r\n\r\n")
-            # Test sibling directory traversal (/files/../pub_evil/secret.txt -> 403/404, never secret!)
-            results["sf_trav"] = open_work("sf", b"GET /files/../pub_evil/secret.txt HTTP/1.1\r\nHost: localhost\r\n\r\n")
-            # Test HTML escaping on directory listing
-            results["sf_dir"] = open_work("sf", b"GET /files/ HTTP/1.1\r\nHost: localhost\r\n\r\n")
-            # Test http_proxy 407 auth failure closes pair without leak
-            results["hp_407"] = open_work("hp", b"GET http://127.0.0.1:%d/ HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n" % http_be_port)
-            # Test http_proxy authenticated GET
-            cred = base64.b64encode(b"u1:p1").decode()
-            results["hp_ok"] = open_work("hp", f"GET http://127.0.0.1:{http_be_port}/ HTTP/1.1\r\nHost: 127.0.0.1\r\nProxy-Authorization: Basic {cred}\r\n\r\n".encode())
-            results["done"] = True
-            time.sleep(0.2)
-            c.close()
-
-        t = threading.Thread(target=mock_frps, daemon=True)
+        t = threading.Thread(
+            target=run_mock_frps_v2,
+            args=(srv, token, http_be_port, results),
+            daemon=True,
+        )
         t.start()
         proc = run_xfrpc(str(conf))
         try:
@@ -586,12 +639,10 @@ def test_e2e_v1_udp_tail_and_visitor_and_ws():
     udp_received = []
 
     def udp_backend():
-        try:
+        with contextlib.suppress(OSError):
             data, addr = udp_be.recvfrom(4096)
             udp_received.append(data)
             udp_be.sendto(b"pong:" + data, addr)
-        except Exception:
-            pass
 
     threading.Thread(target=udp_backend, daemon=True).start()
 
@@ -756,6 +807,33 @@ def snappy_frame_encode_uncomp(raw: bytes, send_header: bool = True) -> bytes:
     return bytes(buf)
 
 
+def try_parse_snappy_v1_udp(buf: bytes):
+    try:
+        raw_msg = snappy_frame_decode(buf)
+        if len(raw_msg) < 9:
+            return None
+        ml = struct.unpack(">Q", raw_msg[1:9])[0]
+        if len(raw_msg) < 9 + ml:
+            return None
+        assert chr(raw_msg[0]) == "u"
+        return json.loads(raw_msg[9:9 + ml].decode("utf-8"))
+    except (IndexError, ValueError, struct.error, AssertionError):
+        return None
+
+
+def connect_with_retry(host: str, port: int, timeout: float = 4.0) -> socket.socket:
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            s = socket.create_connection((host, port), timeout=timeout)
+            s.settimeout(timeout)
+            return s
+        except OSError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.05)
+
+
 def test_e2e_nonmux_visitor_and_sudp():
     frps_port = alloc_port()
     stcp_port = alloc_port()
@@ -812,10 +890,8 @@ def test_e2e_nonmux_visitor_and_sudp():
             assert vmt1 == "v" and nvc1["proxy_name"] == "peer_stcp"
             oversized = encode_v1_msg("3", {"run_id": "visrun", "proxy_name": "peer_stcp", "error": "", "pad": "x" * 65540})
             assert len(oversized) > 65536
-            try:
+            with contextlib.suppress(OSError):
                 v1.sendall(oversized)
-            except OSError:
-                pass
             v1.close()
 
             # 3. STCP Visitor attempt #2: valid relay + clean EOF (del_proxy_client_by_stream_id)
@@ -846,16 +922,9 @@ def test_e2e_nonmux_visitor_and_sudp():
                 if not chunk:
                     break
                 plain_snappy.extend(vdec.update(chunk))
-                try:
-                    raw_msg = snappy_frame_decode(bytes(plain_snappy))
-                    if len(raw_msg) >= 9:
-                        ml = struct.unpack(">Q", raw_msg[1:9])[0]
-                        if len(raw_msg) >= 9 + ml:
-                            assert chr(raw_msg[0]) == "u"
-                            udp_msg = json.loads(raw_msg[9:9+ml].decode("utf-8"))
-                            break
-                except Exception:
-                    pass
+                udp_msg = try_parse_snappy_v1_udp(bytes(plain_snappy))
+                if udp_msg is not None:
+                    break
             assert udp_msg is not None
             results["sudp_in"] = base64.b64decode(udp_msg["c"])
 
@@ -877,18 +946,6 @@ def test_e2e_nonmux_visitor_and_sudp():
             dec.close()
             enc.close()
             ctl.close()
-
-        def connect_with_retry(host, port, timeout=4.0):
-            deadline = time.monotonic() + timeout
-            while True:
-                try:
-                    s = socket.create_connection((host, port), timeout=timeout)
-                    s.settimeout(timeout)
-                    return s
-                except OSError:
-                    if time.monotonic() >= deadline:
-                        raise
-                    time.sleep(0.05)
 
         t = threading.Thread(target=mock_frps_vis, daemon=True)
         t.start()
@@ -996,7 +1053,10 @@ def test_e2e_ws_real_client():
                     break
             assert ws_key
             accept = base64.b64encode(
-                hashlib.sha1((ws_key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()
+                hashlib.sha1(
+                    (ws_key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode(),
+                    usedforsecurity=False,
+                ).digest()
             ).decode()
             c.sendall(
                 f"HTTP/1.1 101 Switching Protocols\r\n"
@@ -1037,12 +1097,10 @@ def test_e2e_ws_real_client():
             enc.close()
 
             # Accept reconnect attempt and close immediately (EOF during WS_HANDSHAKE tests )
-            try:
+            with contextlib.suppress(OSError):
                 c2, _ = srv.accept()
                 c2.recv(512)
                 c2.close()
-            except Exception:
-                pass
             results["done"] = True
 
         t = threading.Thread(target=mock_ws_frps, daemon=True)
@@ -1060,12 +1118,203 @@ def test_e2e_ws_real_client():
     print("PASS: test_e2e_ws_real_client")
 
 
+class _H2HRecorderHandler(http.server.BaseHTTPRequestHandler):
+    recorded_reqs = []
+
+    def do_GET(self):
+        self.recorded_reqs.append((self.path, self.headers.get("Host"), self.headers.get("Connection")))
+        self.send_response(200)
+        self.send_header("Content-Length", "7")
+        self.end_headers()
+        self.wfile.write(b"h2h-200")
+
+    def log_message(self, *args):
+        return
+
+
+class MockFrpsV1Mux:
+    def __init__(self, conn: socket.socket, key: bytes):
+        self.conn = conn
+        self.key = key
+        self.sid = 1
+        self.stream_rx = {}
+        self.work_sids = []
+        self.enc = None
+        self.dec = None
+
+    def pump_one(self):
+        _, m_t, m_fl, m_sid, m_l, m_d = read_tmux(self.conn)
+        if m_t == 2:
+            self.conn.sendall(encode_tmux(2, 2, m_l, b""))
+            return
+        if m_sid != self.sid and (m_fl & 1) and m_sid not in self.stream_rx:
+            self.stream_rx[m_sid] = bytearray()
+            self.work_sids.append(m_sid)
+        if m_t == 0 and m_l > 0:
+            self.stream_rx.setdefault(m_sid, bytearray()).extend(m_d)
+
+    def read_stream_bytes(self, target_sid: int, n: int) -> bytes:
+        buf = self.stream_rx.setdefault(target_sid, bytearray())
+        while len(buf) < n:
+            self.pump_one()
+        res = bytes(buf[:n])
+        del buf[:n]
+        return res
+
+    def handshake_and_register(self, proxy_count: int):
+        _, _, fl, sid, length, data = read_tmux(self.conn)
+        assert (fl & 1) and sid == 1
+        if length == 0:
+            _, _, fl, sid, length, data = read_tmux(self.conn)
+        self.sid = sid
+        assert chr(data[0]) == "o"
+        self.conn.sendall(
+            encode_tmux(0, 2, sid, encode_v1_msg("1", {"version": "0.72.0", "run_id": "plgrun", "error": ""}))
+        )
+
+        s_iv = os.urandom(16)
+        self.enc = CFBStream(self.key, s_iv, encrypt=True)
+        self.conn.sendall(encode_tmux(0, 0, sid, s_iv + self.enc.update(encode_v1_msg("r", {}))))
+
+        c_iv = self.read_stream_bytes(sid, 16)
+        self.dec = CFBStream(self.key, c_iv, encrypt=False)
+
+        for _ in range(proxy_count):
+            mtype, pr = read_v1_msg(lambda n: self.dec.update(self.read_stream_bytes(sid, n)))
+            assert mtype == "p"
+            resp = encode_v1_msg("2", {
+                "run_id": "plgrun",
+                "proxy_name": pr["proxy_name"],
+                "error": "",
+                "remote_port": pr.get("remote_port", 0),
+            })
+            self.conn.sendall(encode_tmux(0, 0, sid, self.enc.update(resp)))
+
+    def open_work_stream(self, proxy_name: str):
+        while not self.work_sids:
+            self.pump_one()
+        wsid = self.work_sids.pop(0)
+        wmt, _ = read_v1_msg(lambda n: self.read_stream_bytes(wsid, n))
+        assert wmt == "w"
+        swc = encode_v1_msg("s", {
+            "proxy_name": proxy_name,
+            "src_addr": "127.0.0.1",
+            "dst_addr": "127.0.0.1",
+            "src_port": 33333,
+            "dst_port": 443,
+            "error": "",
+        })
+        self.conn.sendall(encode_tmux(0, 2, wsid, swc))
+        return wsid, self.stream_rx[wsid]
+
+    def close(self):
+        if self.dec is not None:
+            self.dec.close()
+        if self.enc is not None:
+            self.enc.close()
+        self.conn.close()
+
+
+def _pump_mux_to_sp(conn: socket.socket, wsid: int, wbuf: bytearray, sp_a: socket.socket):
+    with contextlib.suppress(OSError, EOFError):
+        if wbuf:
+            sp_a.sendall(bytes(wbuf))
+            wbuf.clear()
+        while True:
+            _, m_t, m_fl, m_sid, m_l, m_d = read_tmux(conn)
+            if m_t == 2:
+                conn.sendall(encode_tmux(2, 2, m_l, b""))
+            elif m_sid == wsid:
+                if m_t == 0 and m_l > 0:
+                    sp_a.sendall(m_d)
+                if m_fl & 12:
+                    sp_a.shutdown(socket.SHUT_WR)
+                    break
+
+
+def _pump_sp_to_mux(conn: socket.socket, wsid: int, sp_a: socket.socket):
+    with contextlib.suppress(OSError):
+        while True:
+            chunk = sp_a.recv(4096)
+            if not chunk:
+                break
+            conn.sendall(encode_tmux(0, 0, wsid, chunk))
+
+
+def _probe_https2http_tls(sp_b: socket.socket, ca_crt: Path) -> bytes:
+    ssl_ctx = ssl.create_default_context(cafile=str(ca_crt))
+    tls_sock = ssl_ctx.wrap_socket(sp_b, server_hostname="127.0.0.1")
+    tls_sock.settimeout(8.0)
+    try:
+        tls_sock.sendall(
+            b"GET /verify HTTP/1.1\r\n"
+            b"Host: evil.attacker.example\r\n"
+            b"Connection: keep-alive\r\n\r\n"
+        )
+        resp = bytearray()
+        with contextlib.suppress(ssl.SSLZeroReturnError):
+            while True:
+                ch = tls_sock.recv(4096)
+                if not ch:
+                    break
+                resp.extend(ch)
+        return bytes(resp)
+    finally:
+        tls_sock.close()
+
+
+def run_mock_frps_v1_mux(srv: socket.socket, key: bytes, ca_crt: Path, h2h_tls_body: list):
+    conn, _ = srv.accept()
+    conn.settimeout(8.0)
+    mux = MockFrpsV1Mux(conn, key)
+    try:
+        mux.handshake_and_register(proxy_count=2)
+        wsid, wbuf = mux.open_work_stream("h2h")
+
+        sp_a, sp_b = socket.socketpair()
+        sp_a.settimeout(8.0)
+        pt = threading.Thread(target=_pump_mux_to_sp, args=(conn, wsid, wbuf, sp_a), daemon=True)
+        st = threading.Thread(target=_pump_sp_to_mux, args=(conn, wsid, sp_a), daemon=True)
+        pt.start()
+        st.start()
+
+        h2h_tls_body.append(_probe_https2http_tls(sp_b, ca_crt))
+        pt.join(timeout=3.0)
+        sp_a.close()
+    finally:
+        mux.close()
+
+
+def _verify_instaloader_http(insta_port: int, argv_log: Path, proc: subprocess.Popen):
+    assert wait_port("127.0.0.1", insta_port, timeout=6.0)
+    for bad_prof in ("-badflag", "foo&id", "a;id"):
+        resp_txt = http_post_json_local(insta_port, "/", {"action": "download", "profile": bad_prof})
+        assert "failed" in resp_txt
+        assert not argv_log.exists()
+
+    assert "ok" in http_post_json_local(insta_port, "/", {"action": "download", "profile": "gooduser"})
+    deadline = time.monotonic() + 3.0
+    while not argv_log.exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert argv_log.read_text().splitlines() == [
+        "--no-captions",
+        "--no-metadata-json",
+        "--no-compress-json",
+        "--no-pictures",
+        "--",
+        "gooduser",
+    ]
+
+    assert "ok" in http_post_json_local(insta_port, "/", {"action": "stop"})
+    time.sleep(0.1)
+    assert proc.poll() is None
+
+
 # ============================================================================
 # E2E 3: instaloader hardening + https2http Host/Connection/TLS + TOML
 #        Covers , , , # ============================================================================
 def test_e2e_instaloader_and_https2http_and_toml():
     with tempfile.TemporaryDirectory(prefix="xfrpc_e2e_plug_") as tmpdir:
-        # Mock instaloader CLI script recording argv
         bin_dir = Path(tmpdir) / "bin"
         bin_dir.mkdir()
         argv_log = Path(tmpdir) / "insta_argv.txt"
@@ -1077,41 +1326,29 @@ def test_e2e_instaloader_and_https2http_and_toml():
         )
         mock_insta.chmod(0o755)
 
-        # Bad explicit crtPath TOML MUST exit non-zero
+        missing_crt = Path(tmpdir) / "nonexistent_e2e_cert_12345.crt"
+        missing_key = Path(tmpdir) / "nonexistent_e2e_key_12345.key"
         bad_toml = Path(tmpdir) / "bad_cert.toml"
         bad_toml.write_text(
             'serverAddr = "127.0.0.1"\nserverPort = 21000\n\n'
             '[[proxies]]\nname = "bad_h2h"\ntype = "tcp"\n'
             'plugin.type = "https2http"\nplugin.localAddr = "127.0.0.1:21080"\n'
-            'plugin.crtPath = "/tmp/nonexistent_e2e_cert_12345.crt"\n'
-            'plugin.keyPath = "/tmp/nonexistent_e2e_key_12345.key"\n'
+            f'plugin.crtPath = "{missing_crt}"\n'
+            f'plugin.keyPath = "{missing_key}"\n'
         )
         bad_proc = subprocess.run([str(XFRPC_BIN), "-c", str(bad_toml), "-f"],
                                   capture_output=True, text=True, timeout=5)
         assert bad_proc.returncode != 0
 
-        # HTTP backend to verify https2http rewrites Host + forces Connection: close
         http_be_port = alloc_port()
-        be_reqs = []
-
-        class H2HHandler(http.server.BaseHTTPRequestHandler):
-            def do_GET(self):
-                be_reqs.append((self.path, self.headers.get("Host"), self.headers.get("Connection")))
-                self.send_response(200)
-                self.send_header("Content-Length", "7")
-                self.end_headers()
-                self.wfile.write(b"h2h-200")
-            def log_message(self, *args):
-                pass
-
-        be_srv = http.server.ThreadingHTTPServer(("127.0.0.1", http_be_port), H2HHandler)
+        _H2HRecorderHandler.recorded_reqs = []
+        be_srv = http.server.ThreadingHTTPServer(("127.0.0.1", http_be_port), _H2HRecorderHandler)
         threading.Thread(target=be_srv.serve_forever, daemon=True).start()
 
         frps_port = alloc_port()
         insta_port = alloc_port()
         token = "plug-token"
         key = derive_frp_v1_key(token)
-
         ca_crt, srv_crt, srv_key = make_test_certs(Path(tmpdir))
 
         conf = Path(tmpdir) / "xfrpc.toml"
@@ -1136,176 +1373,16 @@ def test_e2e_instaloader_and_https2http_and_toml():
         srv.settimeout(8.0)
 
         h2h_tls_body = []
-
-        def mock_frps_mux():
-            c, _ = srv.accept()
-            c.settimeout(8.0)
-            # Login in stream 1? No, v1 tcp_mux connects TCP, sends SYN on stream 1 then Login plaintext!
-            ver, mt, fl, sid, l, d = read_tmux(c)
-            assert (fl & 1) and sid == 1
-            if l == 0:
-                _, mt, fl, sid, l, d = read_tmux(c)
-            # Parse Login msg (9B hdr + json)
-            assert chr(d[0]) == "o"
-            # ACK + LoginResp
-            c.sendall(encode_tmux(0, 2, sid, encode_v1_msg("1", {"version": "0.72.0", "run_id": "plgrun", "error": ""})))
-
-            s_iv = os.urandom(16)
-            enc = CFBStream(key, s_iv, encrypt=True)
-            c.sendall(encode_tmux(0, 0, sid, s_iv + enc.update(encode_v1_msg("r", {}))))
-
-            stream_rx = {}
-            work_sids = []
-
-            def pump_one():
-                _, m_t, m_fl, m_sid, m_l, m_d = read_tmux(c)
-                if m_t == 2:
-                    c.sendall(encode_tmux(2, 2, m_l, b""))
-                else:
-                    if m_sid != sid and (m_fl & 1) and m_sid not in stream_rx:
-                        stream_rx[m_sid] = bytearray()
-                        work_sids.append(m_sid)
-                    if m_t == 0 and m_l > 0:
-                        stream_rx.setdefault(m_sid, bytearray()).extend(m_d)
-
-            buf = stream_rx.setdefault(sid, bytearray())
-            def read_mux_bytes(n):
-                while len(buf) < n:
-                    pump_one()
-                res = bytes(buf[:n])
-                del buf[:n]
-                return res
-
-            c_iv = read_mux_bytes(16)
-            dec = CFBStream(key, c_iv, encrypt=False)
-
-            for _ in range(2):
-                mtype, pr = read_v1_msg(lambda n: dec.update(read_mux_bytes(n)))
-                assert mtype == "p"
-                c.sendall(encode_tmux(0, 0, sid, enc.update(encode_v1_msg("2", {"run_id": "plgrun", "proxy_name": pr["proxy_name"], "error": "", "remote_port": pr.get("remote_port", 0)}))))
-
-            # Wait for client's work stream (wsid=3) and consume its NewWorkConn header
-            while not work_sids:
-                pump_one()
-            wsid = work_sids.pop(0)
-            wbuf = stream_rx[wsid]
-            def read_ws_bytes(n):
-                while len(wbuf) < n:
-                    pump_one()
-                out = bytes(wbuf[:n])
-                del wbuf[:n]
-                return out
-            wmt, _ = read_v1_msg(read_ws_bytes)
-            assert wmt == "w"
-
-            swc = encode_v1_msg("s", {"proxy_name": "h2h", "src_addr": "127.0.0.1", "dst_addr": "127.0.0.1", "src_port": 33333, "dst_port": 443, "error": ""})
-            c.sendall(encode_tmux(0, 2, wsid, swc))
-
-            sp_a, sp_b = socket.socketpair()
-            sp_a.settimeout(8.0)
-
-            def pump_mux_to_sp():
-                try:
-                    if wbuf:
-                        sp_a.sendall(bytes(wbuf))
-                        wbuf.clear()
-                    while True:
-                        _, m_t, m_fl, m_sid, m_l, m_d = read_tmux(c)
-                        if m_t == 2:
-                            c.sendall(encode_tmux(2, 2, m_l, b""))
-                        elif m_sid == wsid and m_t == 0:
-                            if m_l > 0:
-                                sp_a.sendall(m_d)
-                            if m_fl & 12:
-                                sp_a.shutdown(socket.SHUT_WR)
-                                break
-                        elif m_sid == wsid and (m_fl & 12):
-                            sp_a.shutdown(socket.SHUT_WR)
-                            break
-                except Exception:
-                    pass
-
-            pt = threading.Thread(target=pump_mux_to_sp, daemon=True)
-            pt.start()
-
-            def pump_sp_to_mux():
-                try:
-                    while True:
-                        chunk = sp_a.recv(4096)
-                        if not chunk:
-                            break
-                        c.sendall(encode_tmux(0, 0, wsid, chunk))
-                except Exception:
-                    pass
-
-            st = threading.Thread(target=pump_sp_to_mux, daemon=True)
-            st.start()
-
-            ssl_ctx = ssl.create_default_context(cafile=str(ca_crt))
-            tls_sock = ssl_ctx.wrap_socket(sp_b, server_hostname="127.0.0.1")
-            tls_sock.settimeout(8.0)
-            tls_sock.sendall(
-                b"GET /verify HTTP/1.1\r\n"
-                b"Host: evil.attacker.example\r\n"
-                b"Connection: keep-alive\r\n\r\n"
-            )
-            resp = bytearray()
-            while True:
-                try:
-                    ch = tls_sock.recv(4096)
-                    if not ch:
-                        break
-                    resp.extend(ch)
-                except ssl.SSLZeroReturnError:
-                    break
-            h2h_tls_body.append(bytes(resp))
-            tls_sock.close()
-            pt.join(timeout=3.0)
-            dec.close()
-            enc.close()
-            c.close()
-
-        mt = threading.Thread(target=mock_frps_mux, daemon=True)
+        mt = threading.Thread(
+            target=run_mock_frps_v1_mux,
+            args=(srv, key, ca_crt, h2h_tls_body),
+            daemon=True,
+        )
         mt.start()
         env = {"PATH": f"{bin_dir}:{os.environ.get('PATH', '')}"}
         proc = run_xfrpc(str(conf), env=env, cwd=tmpdir)
         try:
-            assert wait_port("127.0.0.1", insta_port, timeout=6.0)
-            def post_insta(payload: dict) -> str:
-                req = urllib.request.Request(
-                    f"http://127.0.0.1:{insta_port}/",
-                    data=json.dumps(payload).encode("utf-8"),
-                    headers={"Content-Type": "application/json"},
-                    method="POST",
-                )
-                with urllib.request.urlopen(req, timeout=3.0) as r:
-                    assert r.status == 200
-                    return r.read().decode("utf-8")
-
-            # Test instaloader security & argv="--" & /stop resilience
-            for bad_prof in ("-badflag", "foo&id", "a;id"):
-                resp_txt = post_insta({"action": "download", "profile": bad_prof})
-                assert "failed" in resp_txt
-                assert not argv_log.exists()
-
-            assert "ok" in post_insta({"action": "download", "profile": "gooduser"})
-            deadline = time.monotonic() + 3.0
-            while not argv_log.exists() and time.monotonic() < deadline:
-                time.sleep(0.05)
-            assert argv_log.read_text().splitlines() == [
-                "--no-captions",
-                "--no-metadata-json",
-                "--no-compress-json",
-                "--no-pictures",
-                "--",
-                "gooduser",
-            ]
-
-            # action="stop" must NOT terminate xfrpc!
-            assert "ok" in post_insta({"action": "stop"})
-            time.sleep(0.1)
-            assert proc.poll() is None
-
+            _verify_instaloader_http(insta_port, argv_log, proc)
             mt.join(timeout=10.0)
         finally:
             stop_xfrpc_clean(proc)
@@ -1313,8 +1390,96 @@ def test_e2e_instaloader_and_https2http_and_toml():
             be_srv.shutdown()
 
         assert len(h2h_tls_body) == 1 and b"h2h-200" in h2h_tls_body[0]
-        assert be_reqs == [("/verify", "backend.internal", "close")]
+        assert _H2HRecorderHandler.recorded_reqs == [("/verify", "backend.internal", "close")]
     print("PASS: test_e2e_instaloader_and_https2http_and_toml")
+
+
+def _start_tagged_echo_server(port: int, tag: bytes, stop_echo: threading.Event):
+    ls = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    ls.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    ls.bind(("127.0.0.1", port))
+    ls.listen(8)
+    ls.settimeout(0.2)
+
+    def run():
+        try:
+            with contextlib.suppress(OSError):
+                while not stop_echo.is_set():
+                    try:
+                        c, _ = ls.accept()
+                    except socket.timeout:
+                        continue
+                    d = c.recv(128)
+                    if d:
+                        c.sendall(tag + d)
+                        time.sleep(0.05)
+                    c.close()
+        finally:
+            ls.close()
+
+    threading.Thread(target=run, daemon=True).start()
+
+
+def _run_oidc_tls_accept_loop(oidc_sock: socket.socket, oidc_ctx: ssl.SSLContext, oidc_sni: list):
+    def sni_cb(ssock, sname, sctx):
+        if sname:
+            oidc_sni.append(sname)
+
+    oidc_ctx.sni_callback = sni_cb
+    for _ in range(2):
+        with contextlib.suppress(OSError, ssl.SSLError):
+            raw, _ = oidc_sock.accept()
+            ts = oidc_ctx.wrap_socket(raw, server_side=True)
+            ts.recv(2048)
+            body = b'{"access_token":"oidc-e2e-tok"}'
+            ts.sendall(
+                b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s"
+                % (len(body), body)
+            )
+            ts.close()
+
+
+def _run_frps_tls_loop(
+    frps_raw: socket.socket,
+    frps_ctx: ssl.SSLContext,
+    logged_in: list,
+    logged_in_ev: threading.Event,
+):
+    while True:
+        try:
+            raw, _ = frps_raw.accept()
+        except OSError:
+            break
+        with contextlib.suppress(OSError, EOFError, ssl.SSLError):
+            ts = frps_ctx.wrap_socket(raw, server_side=True)
+            ts.settimeout(6.0)
+            mt, msg = read_v1_msg(lambda n: recvall(ts, n))
+            if mt == "o":
+                logged_in.append(msg.get("privilege_key") or msg.get("metas"))
+                logged_in_ev.set()
+                ts.sendall(encode_v1_msg("1", {"version": "0.72.0", "run_id": "tlsrun", "error": ""}))
+                time.sleep(1.0)
+            ts.close()
+
+
+def _write_reload_cfg(conf: Path, frps_port: int, oidc_port: int, ca_crt: Path, hp: int, dr: Path, rp: int, bp: int):
+    conf.write_text(
+        f'serverAddr = "127.0.0.1"\nserverPort = {frps_port}\n'
+        f'transport.tcpMux = false\n'
+        f'transport.tls.enable = true\n'
+        f'transport.tls.trustedCaFile = "{ca_crt}"\n'
+        f'auth.method = "oidc"\n'
+        f'auth.oidc.clientID = "cid"\n'
+        f'auth.oidc.clientSecret = "csec"\n'
+        f'auth.oidc.tokenEndpointURL = "https://[::1]:{oidc_port}/token"\n'
+        f'auth.oidc.trustedCaFile = "{ca_crt}"\n\n'
+        f'[[proxies]]\nname = "web"\ntype = "tcp"\n'
+        f'localPort = {hp}\n'
+        f'plugin.type = "httpd"\nplugin.localPath = "{dr}"\n\n'
+        f'[[proxies]]\nname = "redir"\ntype = "tcp"\n'
+        f'localIP = "127.0.0.1"\nlocalPort = {rp}\nremotePort = {bp}\n'
+        f'plugin.type = "instaloader_redir"\n'
+    )
 
 
 # ============================================================================
@@ -1329,48 +1494,18 @@ def test_e2e_sighup_reload_and_oidc_ipv6_tls():
         (d1 / "ver.txt").write_text("docroot-v1")
         (d2 / "ver.txt").write_text("docroot-v2")
 
-        hport1 = alloc_port()
-        hport2 = alloc_port()
-        rport1 = alloc_port()
-        rport2 = alloc_port()
-        be_port1 = alloc_port()
-        be_port2 = alloc_port()
+        hport1, hport2 = alloc_port(), alloc_port()
+        rport1, rport2 = alloc_port(), alloc_port()
+        be_port1, be_port2 = alloc_port(), alloc_port()
         frps_port = alloc_port()
         oidc_port = alloc_port(socket.AF_INET6)
 
-        # Generate IPv6 + IPv4 SAN cert for OIDC & frps TLS servers
         ca_crt, srv_crt, srv_key = make_test_certs(Path(tmpdir))
 
-        # Two echo backends (loop to ignore wait_port probes with 0 bytes)
         stop_echo = threading.Event()
-        def start_echo(port, tag):
-            ls = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            ls.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            ls.bind(("127.0.0.1", port))
-            ls.listen(8)
-            ls.settimeout(0.2)
-            def run():
-                try:
-                    while not stop_echo.is_set():
-                        try:
-                            c, _ = ls.accept()
-                        except socket.timeout:
-                            continue
-                        d = c.recv(128)
-                        if d:
-                            c.sendall(tag + d)
-                            time.sleep(0.05)
-                        c.close()
-                except Exception:
-                    pass
-                finally:
-                    ls.close()
-            threading.Thread(target=run, daemon=True).start()
+        _start_tagged_echo_server(be_port1, b"be1:", stop_echo)
+        _start_tagged_echo_server(be_port2, b"be2:", stop_echo)
 
-        start_echo(be_port1, b"be1:")
-        start_echo(be_port2, b"be2:")
-
-        # Mock OIDC server on [::1]:oidc_port
         oidc_sock = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
         oidc_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         oidc_sock.bind(("::1", oidc_port))
@@ -1379,26 +1514,8 @@ def test_e2e_sighup_reload_and_oidc_ipv6_tls():
         oidc_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         oidc_ctx.load_cert_chain(str(srv_crt), str(srv_key))
         oidc_sni = []
+        threading.Thread(target=_run_oidc_tls_accept_loop, args=(oidc_sock, oidc_ctx, oidc_sni), daemon=True).start()
 
-        def oidc_accept():
-            for _ in range(2):
-                try:
-                    raw, _ = oidc_sock.accept()
-                    def sni_cb(ssock, sname, sctx):
-                        if sname:
-                            oidc_sni.append(sname)
-                    oidc_ctx.sni_callback = sni_cb
-                    ts = oidc_ctx.wrap_socket(raw, server_side=True)
-                    ts.recv(2048)
-                    body = b'{"access_token":"oidc-e2e-tok"}'
-                    ts.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s" % (len(body), body))
-                    ts.close()
-                except Exception:
-                    pass
-
-        threading.Thread(target=oidc_accept, daemon=True).start()
-
-        # Mock TLS frps (skipping SNI on IPv4 127.0.0.1)
         frps_raw = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         frps_raw.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         frps_raw.bind(("127.0.0.1", frps_port))
@@ -1410,74 +1527,33 @@ def test_e2e_sighup_reload_and_oidc_ipv6_tls():
         frps_ctx.sni_callback = lambda s, n, c: frps_sni.append(n) if n else None
         logged_in = []
         logged_in_ev = threading.Event()
-
-        def frps_tls_srv():
-            while True:
-                try:
-                    raw, _ = frps_raw.accept()
-                except Exception:
-                    break
-                try:
-                    ts = frps_ctx.wrap_socket(raw, server_side=True)
-                    ts.settimeout(6.0)
-                    mt, msg = read_v1_msg(lambda n: recvall(ts, n))
-                    if mt == "o":
-                        logged_in.append(msg.get("privilege_key") or msg.get("metas"))
-                        logged_in_ev.set()
-                        ts.sendall(encode_v1_msg("1", {"version": "0.72.0", "run_id": "tlsrun", "error": ""}))
-                        time.sleep(1.0)
-                    ts.close()
-                except Exception:
-                    pass
-
-        threading.Thread(target=frps_tls_srv, daemon=True).start()
+        threading.Thread(
+            target=_run_frps_tls_loop,
+            args=(frps_raw, frps_ctx, logged_in, logged_in_ev),
+            daemon=True,
+        ).start()
 
         conf = Path(tmpdir) / "xfrpc.toml"
-        def write_cfg(hp, dr, rp, bp):
-            conf.write_text(
-                f'serverAddr = "127.0.0.1"\nserverPort = {frps_port}\n'
-                f'transport.tcpMux = false\n'
-                f'transport.tls.enable = true\n'
-                f'transport.tls.trustedCaFile = "{ca_crt}"\n'
-                f'auth.method = "oidc"\n'
-                f'auth.oidc.clientID = "cid"\n'
-                f'auth.oidc.clientSecret = "csec"\n'
-                f'auth.oidc.tokenEndpointURL = "https://[::1]:{oidc_port}/token"\n'
-                f'auth.oidc.trustedCaFile = "{ca_crt}"\n\n'
-                f'[[proxies]]\nname = "web"\ntype = "tcp"\n'
-                f'localPort = {hp}\n'
-                f'plugin.type = "httpd"\nplugin.localPath = "{dr}"\n\n'
-                f'[[proxies]]\nname = "redir"\ntype = "tcp"\n'
-                f'localIP = "127.0.0.1"\nlocalPort = {rp}\nremotePort = {bp}\n'
-                f'plugin.type = "instaloader_redir"\n'
-            )
-
-        write_cfg(hport1, d1, rport1, be_port1)
+        _write_reload_cfg(conf, frps_port, oidc_port, ca_crt, hport1, d1, rport1, be_port1)
         proc = run_xfrpc(str(conf))
         try:
             assert wait_port("127.0.0.1", hport1, timeout=6.0)
-            with urllib.request.urlopen(f"http://127.0.0.1:{hport1}/ver.txt", timeout=3.0) as r:
-                assert r.read() == b"docroot-v1"
+            assert http_get_local(hport1, "/ver.txt") == b"docroot-v1"
 
-            # Verify tcp_redir v1 forwarding works
             assert wait_port("127.0.0.1", rport1, timeout=4.0)
-            cs = socket.create_connection(("127.0.0.1", rport1), timeout=3.0)
-            cs.sendall(b"hi")
-            assert cs.recv(32) == b"be1:hi"
-            cs.close()
+            with socket.create_connection(("127.0.0.1", rport1), timeout=3.0) as cs:
+                cs.sendall(b"hi")
+                assert cs.recv(32) == b"be1:hi"
 
-            # Mutate config and send SIGHUP!
-            write_cfg(hport2, d2, rport2, be_port2)
+            _write_reload_cfg(conf, frps_port, oidc_port, ca_crt, hport2, d2, rport2, be_port2)
             proc.send_signal(signal.SIGHUP)
             assert wait_port("127.0.0.1", hport2, timeout=6.0)
-            with urllib.request.urlopen(f"http://127.0.0.1:{hport2}/ver.txt", timeout=3.0) as r:
-                assert r.read() == b"docroot-v2"
+            assert http_get_local(hport2, "/ver.txt") == b"docroot-v2"
 
             assert wait_port("127.0.0.1", rport2, timeout=4.0)
-            cs = socket.create_connection(("127.0.0.1", rport2), timeout=3.0)
-            cs.sendall(b"hi")
-            assert cs.recv(32) == b"be2:hi"
-            cs.close()
+            with socket.create_connection(("127.0.0.1", rport2), timeout=3.0) as cs:
+                cs.sendall(b"hi")
+                assert cs.recv(32) == b"be2:hi"
             assert logged_in_ev.wait(timeout=4.0)
         finally:
             stop_echo.set()

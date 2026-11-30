@@ -1266,48 +1266,72 @@ static void quic_deferred_free_cb(evutil_socket_t fd, short events, void *ctx)
 	quic_ctx_free((struct quic_ctx *)ctx);
 }
 
+static void quic_ctx_schedule_deferred_free(struct quic_ctx *qc)
+{
+	if (qc->free_pending)
+		return;
+	debug(LOG_INFO, "QUIC: deferring context destruction");
+	qc->free_pending = true;
+	qc->draining = true;
+	memset(&qc->cbs, 0, sizeof(qc->cbs));
+	if (qc->timer_event)
+		evtimer_del(qc->timer_event);
+	if (qc->udp_read_event)
+		event_del(qc->udp_read_event);
+	if (qc->base) {
+		struct timeval tv = { 0, 0 };
+		event_base_once(qc->base, -1, EV_TIMEOUT,
+				quic_deferred_free_cb, qc, &tv);
+	}
+}
+
+static void quic_ctx_send_close(struct quic_ctx *qc)
+{
+	if (!qc->conn || qc->draining)
+		return;
+	ngtcp2_ccerr ccerr;
+	ngtcp2_ccerr_default(&ccerr);
+	ngtcp2_ccerr_set_application_error(&ccerr, NGTCP2_NO_ERROR, NULL, 0);
+	ngtcp2_ssize nwritten = ngtcp2_conn_write_connection_close(
+		qc->conn, NULL, NULL, qc->write_buf, sizeof(qc->write_buf),
+		&ccerr, timestamp_ns());
+	/* Best-effort send */
+	if (nwritten > 0) {
+		sendto(qc->udp_fd, qc->write_buf,
+		       (size_t)nwritten, 0,
+		       (struct sockaddr *)&qc->peer_addr,
+		       sizeof(qc->peer_addr));
+	}
+}
+
+static void quic_ctx_free_tls(struct quic_ctx *qc)
+{
+#ifdef USE_NGTCP2_OSSL
+	if (qc->ssl)
+		SSL_set_app_data(qc->ssl, NULL);
+	if (qc->ossl_ctx) {
+		ngtcp2_crypto_ossl_ctx_del(qc->ossl_ctx);
+		qc->ossl_ctx = NULL;
+	}
+#endif
+	if (qc->ssl)
+		SSL_free(qc->ssl);
+	if (qc->ssl_ctx)
+		SSL_CTX_free(qc->ssl_ctx);
+}
+
 void quic_ctx_free(struct quic_ctx *qc)
 {
 	if (!qc)
 		return;
 
 	if (qc->in_ngtcp2_cb > 0) {
-		if (!qc->free_pending) {
-			debug(LOG_INFO, "QUIC: deferring context destruction");
-			qc->free_pending = true;
-			qc->draining = true;
-			memset(&qc->cbs, 0, sizeof(qc->cbs));
-			if (qc->timer_event)
-				evtimer_del(qc->timer_event);
-			if (qc->udp_read_event)
-				event_del(qc->udp_read_event);
-			if (qc->base) {
-				struct timeval tv = { 0, 0 };
-				event_base_once(qc->base, -1, EV_TIMEOUT,
-						quic_deferred_free_cb, qc, &tv);
-			}
-		}
+		quic_ctx_schedule_deferred_free(qc);
 		return;
 	}
 
 	debug(LOG_INFO, "QUIC: destroying context");
-
-	/* Send connection close */
-	if (qc->conn && !qc->draining) {
-		ngtcp2_ccerr ccerr;
-		ngtcp2_ccerr_default(&ccerr);
-		ngtcp2_ccerr_set_application_error(&ccerr, NGTCP2_NO_ERROR, NULL, 0);
-		ngtcp2_ssize nwritten = ngtcp2_conn_write_connection_close(
-			qc->conn, NULL, NULL, qc->write_buf, sizeof(qc->write_buf),
-			&ccerr, timestamp_ns());
-		/* Best-effort send */
-		if (nwritten > 0) {
-			sendto(qc->udp_fd, qc->write_buf,
-			       (size_t)nwritten, 0,
-			       (struct sockaddr *)&qc->peer_addr,
-			       sizeof(qc->peer_addr));
-		}
-	}
+	quic_ctx_send_close(qc);
 
 	if (qc->timer_event) {
 		evtimer_del(qc->timer_event);
@@ -1326,19 +1350,7 @@ void quic_ctx_free(struct quic_ctx *qc)
 		qt_tx_free(&qc->streams[i].txq);
 	}
 
-#ifdef USE_NGTCP2_OSSL
-	if (qc->ssl)
-		SSL_set_app_data(qc->ssl, NULL);
-	if (qc->ossl_ctx) {
-		ngtcp2_crypto_ossl_ctx_del(qc->ossl_ctx);
-		qc->ossl_ctx = NULL;
-	}
-#endif
-	if (qc->ssl)
-		SSL_free(qc->ssl);
-	if (qc->ssl_ctx)
-		SSL_CTX_free(qc->ssl_ctx);
-
+	quic_ctx_free_tls(qc);
 	free(qc);
 }
 

@@ -357,12 +357,68 @@ unsigned char *encrypt_iv(unsigned char *iv_buf, size_t iv_len)
  * @param ret Address where the pointer to encrypted data will be stored
  * @return The length of the encrypted data, or 0 if encryption fails
  */
+static EVP_CIPHER_CTX *ensure_cipher_ctx(struct frp_coder *coder,
+					 const uint8_t *iv, int encrypt)
+{
+	int init_needed = (iv != NULL);
+	EVP_CIPHER_CTX *ctx = (EVP_CIPHER_CTX *)coder->cipher_ctx;
+	if (!ctx) {
+		ctx = EVP_CIPHER_CTX_new();
+		if (!ctx) {
+			debug(LOG_ERR, "Failed to create cipher context");
+			return NULL;
+		}
+		coder->cipher_ctx = ctx;
+		init_needed = 1;
+	}
+	if (!init_needed)
+		return ctx;
+
+	const uint8_t *use_iv = iv ? iv : coder->iv;
+	int init_ok = encrypt ?
+		EVP_EncryptInit_ex(ctx, EVP_aes_128_cfb(),
+				   NULL, coder->key, use_iv) :
+		EVP_DecryptInit_ex(ctx, EVP_aes_128_cfb(),
+				   NULL, coder->key, use_iv);
+	if (!init_ok) {
+		debug(LOG_ERR, "EVP cipher init error!");
+		EVP_CIPHER_CTX_free(ctx);
+		coder->cipher_ctx = NULL;
+		return NULL;
+	}
+	return ctx;
+}
+
+static int run_cipher_update_final(EVP_CIPHER_CTX *ctx, int encrypt,
+				   const uint8_t *in, size_t inlen,
+				   uint8_t *outbuf, int *outlen)
+{
+	int tmplen = 0;
+	int update_ok = encrypt ?
+		EVP_EncryptUpdate(ctx, outbuf, &tmplen, in, (int)inlen) :
+		EVP_DecryptUpdate(ctx, outbuf, &tmplen, in, (int)inlen);
+	if (!update_ok) {
+		debug(LOG_ERR, "EVP cipher update error!");
+		return -1;
+	}
+	*outlen = tmplen;
+
+	int final_ok = encrypt ?
+		EVP_EncryptFinal_ex(ctx, outbuf + *outlen, &tmplen) :
+		EVP_DecryptFinal_ex(ctx, outbuf + *outlen, &tmplen);
+	if (!final_ok) {
+		debug(LOG_ERR, "EVP cipher final error!");
+		return -1;
+	}
+	*outlen += tmplen;
+	return 0;
+}
+
 static size_t crypt_data_internal(const uint8_t *in, size_t inlen,
 				  struct frp_coder *coder, const uint8_t *iv,
 				  int encrypt, uint8_t **ret)
 {
-	int outlen = 0, tmplen = 0;
-	uint8_t *outbuf = NULL;
+	int outlen = 0;
 
 	if (!in || inlen == 0 || inlen > (size_t)INT_MAX || !coder || !ret) {
 		debug(LOG_ERR, "Invalid input parameters");
@@ -370,65 +426,19 @@ static size_t crypt_data_internal(const uint8_t *in, size_t inlen,
 		return 0;
 	}
 
-	outbuf = calloc(1, inlen + 1);
+	uint8_t *outbuf = calloc(1, inlen + 1);
 	if (!outbuf) {
 		debug(LOG_ERR, "Failed to allocate output buffer");
 		*ret = NULL;
 		return 0;
 	}
 
-	int init_needed = (iv != NULL);
-	EVP_CIPHER_CTX *ctx = (EVP_CIPHER_CTX *)coder->cipher_ctx;
-	if (!ctx) {
-		ctx = EVP_CIPHER_CTX_new();
-		if (!ctx) {
-			debug(LOG_ERR, "Failed to create cipher context");
-			free(outbuf);
-			*ret = NULL;
-			return 0;
-		}
-		coder->cipher_ctx = ctx;
-		init_needed = 1;
-	}
-
-	if (init_needed) {
-		const uint8_t *use_iv = iv ? iv : coder->iv;
-		int init_ok = encrypt ?
-			EVP_EncryptInit_ex(ctx, EVP_aes_128_cfb(),
-					   NULL, coder->key, use_iv) :
-			EVP_DecryptInit_ex(ctx, EVP_aes_128_cfb(),
-					   NULL, coder->key, use_iv);
-		if (!init_ok) {
-			debug(LOG_ERR, "EVP cipher init error!");
-			EVP_CIPHER_CTX_free(ctx);
-			coder->cipher_ctx = NULL;
-			free(outbuf);
-			*ret = NULL;
-			return 0;
-		}
-	}
-
-	int update_ok = encrypt ?
-		EVP_EncryptUpdate(ctx, outbuf, &tmplen, in, (int)inlen) :
-		EVP_DecryptUpdate(ctx, outbuf, &tmplen, in, (int)inlen);
-	if (!update_ok) {
-		debug(LOG_ERR, "EVP cipher update error!");
+	EVP_CIPHER_CTX *ctx = ensure_cipher_ctx(coder, iv, encrypt);
+	if (!ctx || run_cipher_update_final(ctx, encrypt, in, inlen, outbuf, &outlen) != 0) {
 		free(outbuf);
 		*ret = NULL;
 		return 0;
 	}
-	outlen = tmplen;
-
-	int final_ok = encrypt ?
-		EVP_EncryptFinal_ex(ctx, outbuf + outlen, &tmplen) :
-		EVP_DecryptFinal_ex(ctx, outbuf + outlen, &tmplen);
-	if (!final_ok) {
-		debug(LOG_ERR, "EVP cipher final error!");
-		free(outbuf);
-		*ret = NULL;
-		return 0;
-	}
-	outlen += tmplen;
 
 	*ret = outbuf;
 	return (size_t)outlen;

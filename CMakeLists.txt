@@ -27,7 +27,7 @@ find_package(ZLIB REQUIRED)
 # tls.c uses real OpenSSL API (bufferevent_openssl requires struct ssl_st *).
 # crypto.c uses wolfSSL for PBKDF2/AES when USE_WOLFSSL is defined.
 # When wolfSSL is the backend, link both wolfSSL and OpenSSL.
-option(USE_WOLFSSL "Use wolfSSL as TLS backend (default: ON)" ON)
+option(USE_WOLFSSL "Use wolfSSL as TLS backend (default: OFF)" OFF)
 if(USE_WOLFSSL)
     find_library(WOLFSSL_LIB wolfssl)
     find_path(WOLFSSL_INCLUDE_DIR wolfssl/options.h)
@@ -67,14 +67,30 @@ option(ENABLE_QUIC "Enable QUIC transport via ngtcp2" OFF)
 if(ENABLE_QUIC)
     find_library(NGTCP2_LIB ngtcp2)
     find_path(NGTCP2_INCLUDE_DIR ngtcp2/ngtcp2.h)
-    # Auto-detect crypto backend: try wolfssl first, then openssl (ossl)
-    find_library(NGTCP2_CRYPTO_LIB ngtcp2_crypto_wolfssl)
-    if(NGTCP2_CRYPTO_LIB)
-        set(NGTCP2_CRYPTO_BACKEND "wolfssl")
+    # Auto-detect crypto backend matching USE_WOLFSSL (use distinct cache vars)
+    if(USE_WOLFSSL)
+        find_library(NGTCP2_CRYPTO_WOLFSSL_LIB ngtcp2_crypto_wolfssl)
+        if(NGTCP2_CRYPTO_WOLFSSL_LIB)
+            set(NGTCP2_CRYPTO_LIB ${NGTCP2_CRYPTO_WOLFSSL_LIB})
+            set(NGTCP2_CRYPTO_BACKEND "wolfssl")
+        else()
+            find_library(NGTCP2_CRYPTO_OSSL_LIB ngtcp2_crypto_ossl)
+            if(NGTCP2_CRYPTO_OSSL_LIB)
+                set(NGTCP2_CRYPTO_LIB ${NGTCP2_CRYPTO_OSSL_LIB})
+                set(NGTCP2_CRYPTO_BACKEND "openssl")
+            endif()
+        endif()
     else()
-        find_library(NGTCP2_CRYPTO_LIB ngtcp2_crypto_ossl)
-        if(NGTCP2_CRYPTO_LIB)
+        find_library(NGTCP2_CRYPTO_OSSL_LIB ngtcp2_crypto_ossl)
+        if(NGTCP2_CRYPTO_OSSL_LIB)
+            set(NGTCP2_CRYPTO_LIB ${NGTCP2_CRYPTO_OSSL_LIB})
             set(NGTCP2_CRYPTO_BACKEND "openssl")
+        else()
+            find_library(NGTCP2_CRYPTO_WOLFSSL_LIB ngtcp2_crypto_wolfssl)
+            if(NGTCP2_CRYPTO_WOLFSSL_LIB)
+                set(NGTCP2_CRYPTO_LIB ${NGTCP2_CRYPTO_WOLFSSL_LIB})
+                set(NGTCP2_CRYPTO_BACKEND "wolfssl")
+            endif()
         endif()
     endif()
     if(NGTCP2_LIB AND NGTCP2_CRYPTO_LIB AND NGTCP2_INCLUDE_DIR)
@@ -177,14 +193,19 @@ else()
     list(APPEND PROXY_SOURCES quic_client_transport.c)
 endif()
 
+option(ENABLE_UNSAFE_PLUGINS "Enable unsafe shell plugins such as telnetd" OFF)
+
 set(PLUGIN_SOURCES
-    plugins/telnetd.c
     plugins/instaloader.c
     plugins/httpd.c
     plugins/youtubedl.c
     plugins/https2http.c
     plugins/std_plugins.c
 )
+if(ENABLE_UNSAFE_PLUGINS)
+    list(APPEND PLUGIN_SOURCES plugins/telnetd.c)
+    add_definitions(-DXFRPC_ENABLE_UNSAFE_PLUGINS)
+endif()
 
 # Combine all sources
 set(src_xfrpc
@@ -240,6 +261,7 @@ add_executable(xfrpc ${src_xfrpc})
 
 # Suppress stringop-truncation warnings from strncpy in legacy code
 target_compile_options(xfrpc PRIVATE -Wno-stringop-truncation)
+set_source_files_properties(vendor/snappy/snappy.c PROPERTIES COMPILE_OPTIONS "-Wno-unused-but-set-variable")
 
 # Link libraries
 target_link_libraries(xfrpc PRIVATE
@@ -250,3 +272,27 @@ target_link_libraries(xfrpc PRIVATE
 
 # Installation
 install(TARGETS xfrpc DESTINATION bin)
+
+option(BUILD_TESTING "Build unit tests" OFF)
+if(BUILD_TESTING)
+    enable_testing()
+    add_executable(test_telnetd_unit test/test_telnetd_unit.c debug.c)
+    target_compile_options(test_telnetd_unit PRIVATE -Wno-stringop-truncation)
+    target_link_libraries(test_telnetd_unit PRIVATE ${SYSTEM_LIBS} ${EXTRA_LIBS})
+    add_test(NAME telnetd_unit COMMAND test_telnetd_unit)
+
+    if(HAS_QUIC AND NGTCP2_CRYPTO_BACKEND STREQUAL "openssl")
+        set(TEST_XFRPC_SOURCES ${src_xfrpc})
+        list(REMOVE_ITEM TEST_XFRPC_SOURCES main.c)
+        add_executable(test_core_unit test/test_core_unit.c ${TEST_XFRPC_SOURCES})
+        target_compile_options(test_core_unit PRIVATE -Wno-stringop-truncation)
+        target_compile_definitions(test_core_unit PRIVATE
+            XFRPC_CERTS_DIR="${CMAKE_SOURCE_DIR}/test/e2e/certs")
+        target_link_libraries(test_core_unit PRIVATE
+            ${EXTERNAL_LIBS}
+            ${SYSTEM_LIBS}
+            ${EXTRA_LIBS}
+        )
+        add_test(NAME core_unit COMMAND test_core_unit)
+    endif()
+endif()

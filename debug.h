@@ -31,6 +31,7 @@ extern debugconf_t debugconf;
 #define debug(level, format...) _debug(__FILENAME__ , __LINE__, level, format)
 
 /** @internal */
-void _debug(const char *, int, int, const char *, ...);
+void _debug(const char *, int, int, const char *, ...)
+	__attribute__((format(printf, 4, 5)));
 
 #endif

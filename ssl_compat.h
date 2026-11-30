@@ -22,4 +22,13 @@
 #include <openssl/rand.h>
 #include <openssl/md5.h>
 
+static inline int xfrpc_ssl_set1_host(SSL *ssl, const char *host)
+{
+#if OPENSSL_VERSION_NUMBER >= 0x40000000L
+	return SSL_set1_dnsname(ssl, host);
+#else
+	return SSL_set1_host(ssl, host);
+#endif
+}
+
 #endif /* XFRPC_SSL_COMPAT_H */

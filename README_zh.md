@@ -100,8 +100,9 @@ cmake --build build -j
 
 | 选项 | 默认值 | 说明 |
 | :--- | :--- | :--- |
-| `-DUSE_WOLFSSL=ON` | `ON` | 优先使用 wolfSSL 作为 TLS 后端（未找到时自动回退到 OpenSSL） |
+| `-DUSE_WOLFSSL=ON` | `OFF` | 使用 wolfSSL 作为 TLS 后端（默认使用 OpenSSL，开启但未找到时自动回退到 OpenSSL） |
 | `-DENABLE_QUIC=ON` | `OFF` | 通过 `ngtcp2` 启用 QUIC 传输支持 |
+| `-DENABLE_UNSAFE_PLUGINS=ON` | `OFF` | 启用不安全的本地 Shell 插件（`telnetd`） |
 | `-DBUILD_STATIC=ON` | `OFF` | 构建全静态链接二进制文件（`-static`） |
 | `-DDEBUG=ON` | `OFF` | 开启调试日志与 AddressSanitizer 内存泄漏检测 |
 

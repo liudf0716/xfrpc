@@ -20,9 +20,11 @@
 #include <netdb.h>
 #include <openssl/ssl.h>
 #include <openssl/err.h>
+#include <openssl/x509v3.h>
 #include <json-c/json.h>
 
 #include "oidc_auth.h"
+#include "ssl_compat.h"
 #include "debug.h"
 
 #define OIDC_RESPONSE_MAX 8192
@@ -55,31 +57,60 @@ static int parse_url(const char *url, struct parsed_url *out)
 		return -1;
 	}
 
-	/* Parse host:port/path (supports [IPv6]:port/path) */
+	/* Parse [IPv6]:port/path or host:port/path */
 	const char *slash = strchr(p, '/');
-	if (*p == '[') {
-		const char *rb = strchr(p + 1, ']');
-		if (!rb || (slash && rb > slash)) return -1;
-		int host_len = (int)(rb - (p + 1));
-		if (host_len <= 0 || host_len >= (int)sizeof(out->host)) return -1;
+	size_t authority_len = slash ? (size_t)(slash - p) : strlen(p);
+	if (authority_len == 0) return -1;
+
+	if (p[0] == '[') {
+		const char *rbracket = memchr(p + 1, ']', authority_len - 1);
+		if (!rbracket) return -1;
+		size_t host_len = (size_t)(rbracket - (p + 1));
+		if (host_len == 0 || host_len >= sizeof(out->host)) return -1;
 		memcpy(out->host, p + 1, host_len);
 		out->host[host_len] = '\0';
-		if (rb[1] == ':') {
-			out->port = atoi(rb + 2);
+
+		const char *after = rbracket + 1;
+		size_t rem = authority_len - (size_t)(after - p);
+		if (rem > 0) {
+			if (after[0] != ':' || rem == 1) return -1;
+			char port_buf[16];
+			if (rem - 1 >= sizeof(port_buf)) return -1;
+			memcpy(port_buf, after + 1, rem - 1);
+			port_buf[rem - 1] = '\0';
+			char *endptr = NULL;
+			long port_val = strtol(port_buf, &endptr, 10);
+			if (!endptr || *endptr != '\0' || port_val <= 0 || port_val > 65535)
+				return -1;
+			out->port = (int)port_val;
 		}
 	} else {
-		const char *colon = strchr(p, ':');
-		if (colon && (!slash || colon < slash)) {
-			int host_len = (int)(colon - p);
-			if (host_len <= 0 || host_len >= (int)sizeof(out->host)) return -1;
+		const char *colon = memchr(p, ':', authority_len);
+		if (colon) {
+			/* Reject unbracketed IPv6 or extra colons */
+			if (memchr(colon + 1, ':',
+				   authority_len - (size_t)(colon + 1 - p)) != NULL)
+				return -1;
+			size_t host_len = (size_t)(colon - p);
+			size_t port_len = authority_len - host_len - 1;
+			if (host_len == 0 || host_len >= sizeof(out->host) ||
+			    port_len == 0)
+				return -1;
 			memcpy(out->host, p, host_len);
 			out->host[host_len] = '\0';
-			out->port = atoi(colon + 1);
+			char port_buf[16];
+			if (port_len >= sizeof(port_buf)) return -1;
+			memcpy(port_buf, colon + 1, port_len);
+			port_buf[port_len] = '\0';
+			char *endptr = NULL;
+			long port_val = strtol(port_buf, &endptr, 10);
+			if (!endptr || *endptr != '\0' || port_val <= 0 || port_val > 65535)
+				return -1;
+			out->port = (int)port_val;
 		} else {
-			int host_len = slash ? (int)(slash - p) : (int)strlen(p);
-			if (host_len <= 0 || host_len >= (int)sizeof(out->host)) return -1;
-			memcpy(out->host, p, host_len);
-			out->host[host_len] = '\0';
+			if (authority_len >= sizeof(out->host)) return -1;
+			memcpy(out->host, p, authority_len);
+			out->host[authority_len] = '\0';
 		}
 	}
 
@@ -303,6 +334,12 @@ char *oidc_fetch_token(const char *token_endpoint_url,
 	char *post_body = build_post_body(client_id, client_secret, audience, scope);
 	if (!post_body) return NULL;
 
+	char host_hdr[300];
+	if (strchr(url.host, ':') != NULL)
+		snprintf(host_hdr, sizeof(host_hdr), "[%s]", url.host);
+	else
+		snprintf(host_hdr, sizeof(host_hdr), "%s", url.host);
+
 	char request[4096];
 	int req_len = snprintf(request, sizeof(request),
 		"POST %s HTTP/1.1\r\n"
@@ -312,7 +349,7 @@ char *oidc_fetch_token(const char *token_endpoint_url,
 		"Connection: close\r\n"
 		"\r\n"
 		"%s",
-		url.path, url.host, strlen(post_body), post_body);
+		url.path, host_hdr, strlen(post_body), post_body);
 	free(post_body);
 	if (req_len < 0 || (size_t)req_len >= sizeof(request)) {
 		debug(LOG_ERR, "OIDC: HTTP request exceeds buffer size");
@@ -357,22 +394,35 @@ char *oidc_fetch_token(const char *token_endpoint_url,
 			return NULL;
 		}
 		SSL_set_fd(ssl, fd);
-		{
-			struct in_addr addr4;
-			struct in6_addr addr6;
-			int is_ip = (inet_pton(AF_INET, url.host, &addr4) == 1 ||
-				     inet_pton(AF_INET6, url.host, &addr6) == 1);
+		struct in_addr addr4;
+		struct in6_addr addr6;
+		int is_ip = (inet_pton(AF_INET, url.host, &addr4) == 1 ||
+			     inet_pton(AF_INET6, url.host, &addr6) == 1);
+		if (!is_ip)
+			SSL_set_tlsext_host_name(ssl, url.host);
+		if (!insecure_skip_verify) {
+			if (url.host[0] == '\0') {
+				debug(LOG_ERR, "OIDC: empty TLS host");
+				SSL_free(ssl);
+				SSL_CTX_free(ssl_ctx);
+				close(fd);
+				return NULL;
+			}
 			if (!is_ip) {
-				SSL_set_tlsext_host_name(ssl, url.host);
-				if (!insecure_skip_verify && SSL_set1_host(ssl, url.host) != 1) {
+				SSL_set_hostflags(ssl, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
+				if (xfrpc_ssl_set1_host(ssl, url.host) != 1) {
+					debug(LOG_ERR, "OIDC: failed to set host verify for '%s'",
+					      url.host);
 					SSL_free(ssl);
 					SSL_CTX_free(ssl_ctx);
 					close(fd);
 					return NULL;
 				}
-			} else if (!insecure_skip_verify) {
+			} else {
 				X509_VERIFY_PARAM *param = SSL_get0_param(ssl);
 				if (!param || X509_VERIFY_PARAM_set1_ip_asc(param, url.host) != 1) {
+					debug(LOG_ERR, "OIDC: failed to set IP verify for '%s'",
+					      url.host);
 					SSL_free(ssl);
 					SSL_CTX_free(ssl_ctx);
 					close(fd);

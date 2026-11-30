@@ -60,4 +60,9 @@ void tls_log_errors(const char *context);
  */
 int tls_load_certs_to_ctx(void *ctx);
 
+char *tls_get_ca_file(void);
+char *tls_get_cert_file(void);
+char *tls_get_key_file(void);
+char *tls_get_server_name(void);
+
 #endif /* XFRPC_TLS_H */

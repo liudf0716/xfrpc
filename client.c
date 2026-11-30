@@ -39,48 +39,62 @@
 
 static struct proxy_client 	*all_pc = NULL;
 
+static void xfrp_worker_drain_input(struct bufferevent *bev, struct proxy_client *client) {
+	if (!client->local_proxy_bev)
+		return;
+	struct evbuffer *in = bufferevent_get_input(bev);
+	if (!in || evbuffer_get_length(in) == 0)
+		return;
+	if (!client->use_encryption && !client->use_compression) {
+		bufferevent_write_buffer(client->local_proxy_bev, in);
+		return;
+	}
+	struct evbuffer *processed = evbuffer_new();
+	if (!processed)
+		return;
+	proxy_crypto_decode_evbuffer(client, in, processed);
+	bufferevent_write_buffer(client->local_proxy_bev, processed);
+	evbuffer_free(processed);
+}
+
+static void xfrp_worker_flush_local(struct bufferevent *local_bev) {
+	if (!local_bev)
+		return;
+	if (bufferevent_openssl_get_ssl(local_bev)) {
+		bufferevent_flush(local_bev, EV_WRITE, BEV_FLUSH);
+		return;
+	}
+	struct evbuffer *out = bufferevent_get_output(local_bev);
+	int local_fd = bufferevent_getfd(local_bev);
+	if (local_fd < 0 || !out)
+		return;
+	while (evbuffer_get_length(out) > 0) {
+		if (evbuffer_write(out, local_fd) <= 0)
+			break;
+	}
+}
+
 /**
  * @brief Event callback for worker connection events
  */
 static void xfrp_worker_event_cb(struct bufferevent *bev, short what, void *ctx) {
 	struct proxy_client *client = (struct proxy_client *)ctx;
-	if (what & (BEV_EVENT_EOF|BEV_EVENT_ERROR)) {
-		debug(LOG_DEBUG, "Working connection closed");
-		if (client) {
-			uint32_t sid = client->stream_id;
-			if (client->local_proxy_bev && bufferevent_get_input(bev)) {
-				struct evbuffer *in = bufferevent_get_input(bev);
-				if (evbuffer_get_length(in) > 0) {
-					if (client->use_encryption || client->use_compression) {
-						struct evbuffer *processed = evbuffer_new();
-						if (processed) {
-							proxy_crypto_decode_evbuffer(client, in, processed);
-							bufferevent_write_buffer(client->local_proxy_bev, processed);
-							evbuffer_free(processed);
-						}
-					} else {
-						bufferevent_write_buffer(client->local_proxy_bev, in);
-					}
-				}
-			}
-			if (client->local_proxy_bev) {
-				struct evbuffer *out = bufferevent_get_output(client->local_proxy_bev);
-				int local_fd = bufferevent_getfd(client->local_proxy_bev);
-				if (local_fd >= 0 && out) {
-					while (evbuffer_get_length(out) > 0) {
-						int n = evbuffer_write(out, local_fd);
-						if (n <= 0) break;
-					}
-				}
-			}
-			if (client->ctl_bev == bev)
-				client->ctl_bev = NULL;
-			bufferevent_free(bev);
-			del_proxy_client_by_stream_id(sid);
-		} else {
-			bufferevent_free(bev);
-		}
+	if (!(what & (BEV_EVENT_EOF | BEV_EVENT_ERROR)))
+		return;
+
+	debug(LOG_DEBUG, "Working connection closed");
+	if (!client) {
+		bufferevent_free(bev);
+		return;
 	}
+
+	uint32_t sid = client->stream_id;
+	xfrp_worker_drain_input(bev, client);
+	xfrp_worker_flush_local(client->local_proxy_bev);
+	if (client->ctl_bev == bev)
+		client->ctl_bev = NULL;
+	bufferevent_free(bev);
+	del_proxy_client_by_stream_id(sid);
 }
 
 /**
@@ -329,6 +343,10 @@ static void xfrp_local_write_cb(struct bufferevent *bev, void *ctx) {
 	if (client->pending_shutdown_wr) {
 		struct evbuffer *out = bufferevent_get_output(bev);
 		if (!out || evbuffer_get_length(out) == 0) {
+			SSL *local_ssl = bufferevent_openssl_get_ssl(bev);
+			if (local_ssl && SSL_is_init_finished(local_ssl)) {
+				SSL_shutdown(local_ssl);
+			}
 			int fd = bufferevent_getfd(bev);
 			if (fd >= 0) {
 				debug(LOG_INFO, "Stream %u: local output drained, shutting down local write (fd=%d)",
@@ -496,13 +514,13 @@ struct udp_dns_ctx {
 
 static void udp_local_dns_cb(int errcode, struct addrinfo *addr, void *ptr)
 {
-	struct udp_dns_ctx *dctx = ptr;
+	struct udp_dns_ctx *dctx = (struct udp_dns_ctx *)ptr;
 	if (!dctx) {
 		if (addr) evutil_freeaddrinfo(addr);
 		return;
 	}
-	uint32_t sid = dctx->stream_id;
 	int cancelled = dctx->cancelled;
+	uint32_t sid = dctx->stream_id;
 	free(dctx);
 
 	if (cancelled || errcode == EVUTIL_EAI_CANCEL) {
@@ -522,6 +540,7 @@ static void udp_local_dns_cb(int errcode, struct addrinfo *addr, void *ptr)
 		      (client->ps && client->ps->local_ip) ? client->ps->local_ip : "unknown",
 		      evutil_gai_strerror(errcode));
 		clear_udp_dns_pending(client);
+		if (addr) evutil_freeaddrinfo(addr);
 		return;
 	}
 	for (struct addrinfo *ai = addr; ai; ai = ai->ai_next) {
@@ -539,6 +558,9 @@ static void udp_local_dns_cb(int errcode, struct addrinfo *addr, void *ptr)
 			flush_udp_dns_pending(client);
 			break;
 		}
+	}
+	if (!client->udp_local_addr_valid) {
+		clear_udp_dns_pending(client);
 	}
 	evutil_freeaddrinfo(addr);
 }
@@ -576,10 +598,14 @@ static int setup_local_connection(struct proxy_client *client)
 					struct udp_dns_ctx *dctx = calloc(1, sizeof(*dctx));
 					if (dctx) {
 						dctx->stream_id = client->stream_id;
+						dctx->cancelled = 0;
 						client->udp_dns_ctx = dctx;
-						client->udp_dns_req = evdns_getaddrinfo(ctl->dnsbase, ps->local_ip, NULL,
-										       &hints, udp_local_dns_cb, dctx);
-						if (!client->udp_dns_req) {
+						struct evdns_getaddrinfo_request *req =
+							evdns_getaddrinfo(ctl->dnsbase, ps->local_ip, NULL,
+									  &hints, udp_local_dns_cb, dctx);
+						if (req) {
+							client->udp_dns_req = req;
+						} else if (client->udp_dns_ctx == dctx) {
 							free(dctx);
 							client->udp_dns_ctx = NULL;
 						}
@@ -827,17 +853,25 @@ free_proxy_client(struct proxy_client *client)
 	}
 
 	if (client->local_proxy_bev) {
-		int fd = bufferevent_getfd(client->local_proxy_bev);
-		struct evbuffer *out = bufferevent_get_output(client->local_proxy_bev);
-		if (fd >= 0 && out) {
-			while (evbuffer_get_length(out) > 0) {
-				int n = evbuffer_write(out, fd);
-				if (n <= 0) {
-					if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-						struct pollfd pfd = { .fd = fd, .events = POLLOUT };
-						if (poll(&pfd, 1, 50) > 0) continue;
+		SSL *local_ssl = bufferevent_openssl_get_ssl(client->local_proxy_bev);
+		if (local_ssl) {
+			bufferevent_flush(client->local_proxy_bev, EV_WRITE, BEV_FLUSH);
+			if (SSL_is_init_finished(local_ssl)) {
+				SSL_shutdown(local_ssl);
+			}
+		} else {
+			int fd = bufferevent_getfd(client->local_proxy_bev);
+			struct evbuffer *out = bufferevent_get_output(client->local_proxy_bev);
+			if (fd >= 0 && out) {
+				while (evbuffer_get_length(out) > 0) {
+					int n = evbuffer_write(out, fd);
+					if (n <= 0) {
+						if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+							struct pollfd pfd = { .fd = fd, .events = POLLOUT };
+							if (poll(&pfd, 1, 50) > 0) continue;
+						}
+						break;
 					}
-					break;
 				}
 			}
 		}
@@ -886,11 +920,11 @@ free_proxy_client(struct proxy_client *client)
 		evbuffer_free(client->decomp_buf);
 		client->decomp_buf = NULL;
 	}
+	if (client->udp_dns_ctx) {
+		((struct udp_dns_ctx *)client->udp_dns_ctx)->cancelled = 1;
+		client->udp_dns_ctx = NULL;
+	}
 	if (client->udp_dns_req) {
-		if (client->udp_dns_ctx) {
-			((struct udp_dns_ctx *)client->udp_dns_ctx)->cancelled = 1;
-			client->udp_dns_ctx = NULL;
-		}
 		evdns_getaddrinfo_cancel(client->udp_dns_req);
 		client->udp_dns_req = NULL;
 	}

@@ -401,27 +401,49 @@ static int parse_local_addr(const char *addr, char **out_ip, int *out_port)
 
 static void process_plugin_conf(struct proxy_service *ps);
 
-int validate_proxy(struct proxy_service *ps)
+static int str_in_list(const char *val, const char *const *list)
 {
-	// Validate basic requirements
-	if (!ps || !ps->proxy_name || !ps->proxy_type) {
+	if (!val)
+		return 0;
+	for (size_t i = 0; list[i] != NULL; i++) {
+		if (strcmp(val, list[i]) == 0)
+			return 1;
+	}
+	return 0;
+}
+
+static int is_valid_host_header_rewrite(const char *hr)
+{
+	if (!hr)
+		return 1;
+	for (const char *p = hr; *p; p++) {
+		unsigned char c = (unsigned char)*p;
+		if (c <= ' ' || c >= 127)
+			return 0;
+	}
+	return 1;
+}
+
+static int validate_https2http_proxy(struct proxy_service *ps)
+{
+	if (ps->local_port == 0) {
+		debug(LOG_ERR, "Proxy [%s] error: Plugin https2http requires local_port (or plugin_local_addr)", ps->proxy_name);
 		return 0;
 	}
-
-	if (strcmp(ps->proxy_type, "tcp") == 0) {
-		process_plugin_conf(ps);
+	const char *hr = ps->plugin_host_header_rewrite ? ps->plugin_host_header_rewrite : ps->host_header_rewrite;
+	if (!is_valid_host_header_rewrite(hr)) {
+		debug(LOG_ERR, "Proxy [%s] error: Invalid character in hostHeaderRewrite [%s]", ps->proxy_name, hr);
+		return 0;
 	}
+	if (https2http_init_service(ps) < 0) {
+		debug(LOG_ERR, "Proxy [%s] error: Failed to initialize https2http SSL context", ps->proxy_name);
+		return 0;
+	}
+	return 1;
+}
 
-	// Common validation for services needing local endpoints
-	int is_uds = is_uds_proxy(ps);
-	int is_no_endpoint_plugin = (ps->plugin && (
-		strcmp(ps->plugin, "socks5") == 0 ||
-		strcmp(ps->plugin, "http_proxy") == 0 ||
-		strcmp(ps->plugin, "static_file") == 0 ||
-		strcmp(ps->plugin, "telnetd") == 0 ||
-		strcmp(ps->plugin, "httpd") == 0 ||
-		strcmp(ps->plugin, "instaloader") == 0 ||
-		strcmp(ps->plugin, "youtubedl") == 0));
+static int validate_proxy_plugin(struct proxy_service *ps)
+{
 	if (ps->plugin && strcmp(ps->plugin, "unix_domain_socket") == 0 && !ps->plugin_unix_path) {
 		debug(LOG_ERR, "Proxy [%s] error: Plugin unix_domain_socket requires plugin_unix_path", ps->proxy_name);
 		return 0;
@@ -430,90 +452,96 @@ int validate_proxy(struct proxy_service *ps)
 		debug(LOG_ERR, "Proxy [%s] error: Plugin static_file requires plugin.localPath", ps->proxy_name);
 		return 0;
 	}
-	if (is_https2http_proxy(ps)) {
-		if (ps->local_port == 0) {
-			debug(LOG_ERR, "Proxy [%s] error: Plugin https2http requires local_port (or plugin_local_addr)", ps->proxy_name);
-			return 0;
-		}
-		const char *hr = ps->plugin_host_header_rewrite ? ps->plugin_host_header_rewrite : ps->host_header_rewrite;
-		if (hr) {
-			for (const char *p = hr; *p; p++) {
-				if (*p == '\r' || *p == '\n' || *p <= ' ' || (unsigned char)*p >= 127) {
-					debug(LOG_ERR, "Proxy [%s] error: Invalid character in hostHeaderRewrite [%s]", ps->proxy_name, hr);
-					return 0;
-				}
-			}
-		}
-		if (https2http_init_service(ps) < 0) {
-			debug(LOG_ERR, "Proxy [%s] error: Failed to initialize https2http SSL context", ps->proxy_name);
-			return 0;
-		}
-	}
-	int needs_local_endpoint = !is_uds && !is_no_endpoint_plugin && (strcmp(ps->proxy_type, "tcp") == 0 ||
-							  strcmp(ps->proxy_type, "udp") == 0 ||
-							  strcmp(ps->proxy_type, "http") == 0 ||
-							  strcmp(ps->proxy_type, "https") == 0 ||
-							  strcmp(ps->proxy_type, "tcpmux") == 0 ||
-							  strcmp(ps->proxy_type, "stcp") == 0 ||
-							  strcmp(ps->proxy_type, "xtcp") == 0 ||
-							  strcmp(ps->proxy_type, "sudp") == 0);
+	if (is_https2http_proxy(ps))
+		return validate_https2http_proxy(ps);
+	return 1;
+}
 
-	if (needs_local_endpoint && (ps->local_port == 0 || ps->local_ip == NULL)) {
-		debug(LOG_ERR, "Proxy [%s] error: local_port or local_ip not found", 
+static int proxy_needs_local_endpoint(const struct proxy_service *ps)
+{
+	static const char *const no_endpoint_plugins[] = {
+		"socks5", "http_proxy", "static_file", "telnetd",
+		"httpd", "instaloader", "youtubedl", NULL
+	};
+	static const char *const endpoint_types[] = {
+		"tcp", "udp", "http", "https", "tcpmux", "stcp", "xtcp", "sudp", NULL
+	};
+
+	if (is_uds_proxy(ps) || str_in_list(ps->plugin, no_endpoint_plugins))
+		return 0;
+	return str_in_list(ps->proxy_type, endpoint_types);
+}
+
+static int validate_proxy_domains(const struct proxy_service *ps, int is_tcpmux)
+{
+	if (ps->custom_domains && ps->subdomain) {
+		debug(LOG_ERR, "Proxy [%s] error: custom_domains and subdomain cannot be set simultaneously",
 			  ps->proxy_name);
 		return 0;
 	}
+	if (!ps->custom_domains && !ps->subdomain) {
+		debug(LOG_ERR, "Proxy [%s] error: either custom_domains or subdomain must be set%s",
+			  ps->proxy_name, is_tcpmux ? " for tcpmux" : "");
+		return 0;
+	}
+	return 1;
+}
 
-	// Type-specific validation
+static int validate_proxy_type_rules(const struct proxy_service *ps)
+{
+	static const char *const domain_types[] = {"http", "https", NULL};
+	static const char *const sk_types[] = {"stcp", "xtcp", "sudp", NULL};
+	static const char *const basic_types[] = {"tcp", "udp", NULL};
+
 	if (strcmp(ps->proxy_type, "socks5") == 0) {
 		if (ps->remote_port == 0) {
-			debug(LOG_ERR, "Proxy [%s] error: remote_port not found", 
-				  ps->proxy_name);
+			debug(LOG_ERR, "Proxy [%s] error: remote_port not found", ps->proxy_name);
 			return 0;
 		}
+		return 1;
 	}
-	else if (strcmp(ps->proxy_type, "http") == 0 || strcmp(ps->proxy_type, "https") == 0) {
-		// Validate domain configuration
-		if (ps->custom_domains && ps->subdomain) {
-			debug(LOG_ERR, "Proxy [%s] error: custom_domains and subdomain cannot be set simultaneously", 
-				  ps->proxy_name);
-			return 0;
-		}
-		if (!ps->custom_domains && !ps->subdomain) {
-			debug(LOG_ERR, "Proxy [%s] error: either custom_domains or subdomain must be set", 
-				  ps->proxy_name);
-			return 0;
-		}
-	}
-	else if (strcmp(ps->proxy_type, "tcpmux") == 0) {
-		// TCPMux requires domain configuration like http/https
-		if (ps->custom_domains && ps->subdomain) {
-			debug(LOG_ERR, "Proxy [%s] error: custom_domains and subdomain cannot be set simultaneously",
-				  ps->proxy_name);
-			return 0;
-		}
-		if (!ps->custom_domains && !ps->subdomain) {
-			debug(LOG_ERR, "Proxy [%s] error: either custom_domains or subdomain must be set for tcpmux",
-				  ps->proxy_name);
-			return 0;
-		}
-	}
-	else if (strcmp(ps->proxy_type, "stcp") == 0 ||
-			 strcmp(ps->proxy_type, "xtcp") == 0 ||
-			 strcmp(ps->proxy_type, "sudp") == 0) {
-		// STCP/XTCP/SUDP require a secret key
+	if (str_in_list(ps->proxy_type, domain_types))
+		return validate_proxy_domains(ps, 0);
+	if (strcmp(ps->proxy_type, "tcpmux") == 0)
+		return validate_proxy_domains(ps, 1);
+	if (str_in_list(ps->proxy_type, sk_types)) {
 		if (!ps->sk) {
 			debug(LOG_ERR, "Proxy [%s] error: sk (secret_key) must be set for %s",
 				  ps->proxy_name, ps->proxy_type);
 			return 0;
 		}
+		return 1;
 	}
-	else if (strcmp(ps->proxy_type, "tcp") != 0 && strcmp(ps->proxy_type, "udp") != 0) {
+	if (!str_in_list(ps->proxy_type, basic_types)) {
 		debug(LOG_ERR, "Proxy [%s] error: invalid proxy_type", ps->proxy_name);
 		return 0;
 	}
-
 	return 1;
+}
+
+int validate_proxy(struct proxy_service *ps)
+{
+	if (!ps || !ps->proxy_name || !ps->proxy_type) {
+		return 0;
+	}
+
+	if (strcmp(ps->proxy_type, "tcp") == 0) {
+		process_plugin_conf(ps);
+	} else if (strcmp(ps->proxy_type, "socks5") == 0 && ps->remote_port == 0) {
+		ps->remote_port = DEFAULT_SOCKS5_PORT;
+	}
+
+	if (!validate_proxy_plugin(ps)) {
+		return 0;
+	}
+
+	if (proxy_needs_local_endpoint(ps) && (ps->local_port == 0 || ps->local_ip == NULL)) {
+		debug(LOG_ERR, "Proxy [%s] error: local_port or local_ip not found",
+			  ps->proxy_name);
+		return 0;
+	}
+
+	return validate_proxy_type_rules(ps);
 }
 
 /**
@@ -841,11 +869,6 @@ static int proxy_service_handler(void *user, const char *sect, const char *nm, c
 	else {
 		debug(LOG_ERR, "Unknown option %s in section %s", nm, sect);
 		return 0;
-	}
-
-	// Special handling for socks5 default port
-	if (ps->proxy_type && strcmp(ps->proxy_type, "socks5") == 0) {
-		if (ps->remote_port == 0) ps->remote_port = DEFAULT_SOCKS5_PORT;
 	}
 
 	return 1;

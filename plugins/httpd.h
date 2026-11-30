@@ -10,5 +10,6 @@
 #include "../client.h"
 
 void start_httpd_service(struct proxy_service *ps);
+void stop_httpd_service(void);
 
 #endif

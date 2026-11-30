@@ -41,7 +41,10 @@
 #include "quic_client_transport.h"
 #include "wire_v2.h"
 #include "aead_stream.h"
+#include "tcp_redir.h"
+#include "plugins/httpd.h"
 #include "plugins/std_plugins.h"
+#include "xfrpc.h"
 
 static struct control *main_ctl;
 static bool xfrpc_status;
@@ -1046,8 +1049,8 @@ static int is_service_available(struct proxy_service *ps)
  */
 static void handle_type_start_work_conn(struct msg_hdr *msg, int len, void *ctx)
 {
-    debug(LOG_DEBUG, "[START_WORK_CONN] Received TypeStartWorkConn, data_len=%d",
-          msg_hton(msg->length));
+    debug(LOG_DEBUG, "[START_WORK_CONN] Received TypeStartWorkConn, data_len=%llu",
+          (unsigned long long)msg_hton(msg->length));
 
 int data_len = (int)msg_hton(msg->length);
 	debug(LOG_DEBUG, "[START_WORK_CONN] Raw data: %.*s",
@@ -1156,24 +1159,39 @@ int data_len = (int)msg_hton(msg->length);
     debug(LOG_DEBUG, "Proxy service [%s] [%s:%d] starting work connection. Remaining data length %d",
           sr->proxy_name, ps->local_ip, ps->local_port, remaining_len);
 
-    if (remaining_len > 0 && !is_udp_proxy(client->ps)) {
-        SAFE_FREE(client->data_tail);
-        uint8_t *tail = malloc(remaining_len);
-        if (!tail) {
-            debug(LOG_ERR, "Failed to allocate data tail buffer");
-            start_work_conn_resp_free(sr);
-            return;
+    uint8_t *udp_tail = NULL;
+    size_t udp_tail_len = 0;
+
+    if (remaining_len > 0) {
+        if (is_udp_proxy(client->ps)) {
+            udp_tail = malloc((size_t)remaining_len);
+            if (!udp_tail) {
+                debug(LOG_ERR, "Failed to allocate UDP tail buffer");
+                start_work_conn_resp_free(sr);
+                return;
+            }
+            memcpy(udp_tail, msg->data + msg_hton(msg->length), (size_t)remaining_len);
+            udp_tail_len = (size_t)remaining_len;
+        } else {
+            SAFE_FREE(client->data_tail);
+            uint8_t *tail = malloc(remaining_len);
+            if (!tail) {
+                debug(LOG_ERR, "Failed to allocate data tail buffer");
+                start_work_conn_resp_free(sr);
+                return;
+            }
+            memcpy(tail, msg->data + msg_hton(msg->length), remaining_len);
+            client->data_tail = tail;
+            client->data_tail_size = remaining_len;
+            debug(LOG_DEBUG, "Data tail copied (%d bytes)", remaining_len);
         }
-        memcpy(tail, msg->data + msg_hton(msg->length), remaining_len);
-        client->data_tail = tail;
-        client->data_tail_size = remaining_len;
-        debug(LOG_DEBUG, "Data tail copied (%d bytes)", remaining_len);
     }
 
     /* Route XTCP proxies to dedicated NAT hole-punch handler */
     if (ps->proxy_type && strcmp(ps->proxy_type, "xtcp") == 0) {
         debug(LOG_INFO, "[START_WORK_CONN] XTCP proxy '%s' detected, starting NAT hole-punch",
               sr->proxy_name);
+        free(udp_tail);
         xtcp_client_run(client->base, client);
         start_work_conn_resp_free(sr);
         return;
@@ -1183,13 +1201,15 @@ int data_len = (int)msg_hton(msg->length);
     start_xfrp_tunnel(client);
     /* start_xfrp_tunnel may delete & free client on setup failure */
     if (get_proxy_client(sid) != client) {
+        free(udp_tail);
         start_work_conn_resp_free(sr);
         return;
     }
     set_client_work_start(client, 1);
-    if (remaining_len > 0 && is_udp_proxy(client->ps)) {
-        udp_deliver_tail_bytes(client, (const uint8_t *)(msg->data + msg_hton(msg->length)),
-                               (size_t)remaining_len);
+    if (udp_tail && udp_tail_len > 0) {
+        udp_deliver_tail_bytes(client, udp_tail, udp_tail_len);
+        free(udp_tail);
+        udp_tail = NULL;
     }
     if (is_udp_proxy(client->ps) && client->udp_rx_buf &&
         evbuffer_get_length(client->udp_rx_buf) > 0) {
@@ -1634,7 +1654,8 @@ static void v2_consume_plain_frames(struct tmux_stream *st, void *ctx)
 							debug(LOG_DEBUG, "v2 StartWorkConn: preserved %zu bytes data tail",
 							      st->v2_rx_len);
 							st->v2_rx_len = 0;
-							if (is_std_plugin_proxy(client->ps)) {
+							if (is_std_plugin_proxy(client->ps) ||
+							    (is_https2http_proxy(client->ps) && client->bridge_bev)) {
 								send_client_data_tail(client);
 							}
 						} else {
@@ -3277,11 +3298,13 @@ void reload_xfrpc_config(void)
 
 	debug(LOG_INFO, "=== SIGHUP received, reloading config from '%s' ===", config_file);
 
-	/* 1. Stop health checks, visitors, and proxy tunnels */
+	/* 1. Stop health checks, visitors, proxy tunnels, and reloadable worker threads */
 	health_check_stop_all();
 	free_all_visitor_instances();
 	free_all_visitor_confs();
 	clear_all_proxy_client();
+	stop_tcp_redir_services();
+	stop_httpd_service();
 
 	/* 2. Free old config structures */
 	free_all_proxy_services();
@@ -3289,6 +3312,7 @@ void reload_xfrpc_config(void)
 
 	/* 3. Reload config from file */
 	load_config(config_file);
+	start_reloadable_local_services();
 
 	/* 4. Reconnect cleanly with updated config (rebuilds mux streams & proxies) */
 	trigger_reconnect();

@@ -100,8 +100,9 @@ cmake --build build -j
 
 | Option | Default | Description |
 | :--- | :--- | :--- |
-| `-DUSE_WOLFSSL=ON` | `ON` | Use wolfSSL as TLS backend (automatically falls back to OpenSSL if not found) |
+| `-DUSE_WOLFSSL=ON` | `OFF` | Use wolfSSL as TLS backend (defaults to OpenSSL; falls back to OpenSSL if not found) |
 | `-DENABLE_QUIC=ON` | `OFF` | Enable QUIC transport via `ngtcp2` |
+| `-DENABLE_UNSAFE_PLUGINS=ON` | `OFF` | Enable unsafe shell plugins (`telnetd`) |
 | `-DBUILD_STATIC=ON` | `OFF` | Build a fully static binary (`-static` with `.a` libraries) |
 | `-DDEBUG=ON` | `OFF` | Enable debug logging and AddressSanitizer (`-fsanitize=address -fsanitize=leak`) |
 

@@ -10,5 +10,6 @@ enum
 };
 
 int  simple_telnetd_start(uint16_t port);
+int  simple_telnetd_start_addr(const char *local_ip, uint16_t port);
 
 #endif

@@ -59,6 +59,8 @@ httpd_thread(void *arg)
         char *result = realpath(ps->s_root_dir, path);
         if (result == NULL) {
             debug(LOG_ERR, "Failed to resolve real path for %s: %s", ps->s_root_dir, strerror(errno));
+            mg_mgr_free(&mgr);
+            return NULL;
         }
         s_root_dir = path;
     }

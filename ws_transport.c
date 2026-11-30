@@ -204,6 +204,8 @@ static void ws_raw_read_cb(struct bufferevent *bev, void *arg)
 			if (evbuffer_get_length(in) > 16384) {
 				debug(LOG_ERR, "[WS] Handshake response too large");
 				ws_notify_app_event(ctx, BEV_EVENT_ERROR);
+				ws_ctx_cleanup(ctx);
+				return;
 			}
 			return;
 		}
@@ -219,6 +221,7 @@ static void ws_raw_read_cb(struct bufferevent *bev, void *arg)
 			debug(LOG_ERR, "[WS] Upgrade failed: %.120s", resp);
 			free(resp);
 			ws_notify_app_event(ctx, BEV_EVENT_ERROR);
+			ws_ctx_cleanup(ctx);
 			return;
 		}
 		free(resp);
@@ -256,6 +259,12 @@ static void ws_raw_read_cb(struct bufferevent *bev, void *arg)
 			if (avail < hlen + 4) break;
 			hlen += 4;
 		}
+		if (plen > (16u * 1024u * 1024u)) {
+			debug(LOG_ERR, "[WS] Frame too large (%llu)", (unsigned long long)plen);
+			ws_notify_app_event(ctx, BEV_EVENT_ERROR);
+			ws_ctx_cleanup(ctx);
+			return;
+		}
 		if (avail < hlen + plen)
 			break;
 
@@ -277,6 +286,7 @@ static void ws_raw_read_cb(struct bufferevent *bev, void *arg)
 			/* Close frame */
 			free(payload);
 			ws_notify_app_event(ctx, BEV_EVENT_EOF);
+			ws_ctx_cleanup(ctx);
 			return;
 		} else if (opcode == 0x09) {
 			/* Ping -> Pong */
@@ -306,6 +316,7 @@ static void ws_raw_event_cb(struct bufferevent *bev, short what, void *arg)
 	if (what & (BEV_EVENT_EOF | BEV_EVENT_ERROR)) {
 		debug(LOG_DEBUG, "[WS] Underlying connection closed/error (what=0x%x)", what);
 		ws_notify_app_event(ctx, what);
+		ws_ctx_cleanup(ctx);
 	}
 }
 

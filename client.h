@@ -150,6 +150,7 @@ struct proxy_client {
 	struct evbuffer     *decomp_buf;    /* Staging buffer for decompression */
 	struct event        *udp_clean_timer;/* Periodic timer for sweeping idle UDP sessions */
 	struct evdns_getaddrinfo_request *udp_dns_req; /* Pending async DNS request */
+	void                *udp_dns_ctx;    /* Context for async DNS cancellation */
 	struct sockaddr_in   udp_local_addr; /* Pre-resolved local service address */
 	int                  udp_local_addr_valid;
 	struct udp_packet   *udp_dns_pending[32]; /* Packets queued during async DNS */

@@ -489,18 +489,39 @@ static struct bufferevent *connect_unix_server(struct event_base *base, const ch
 	return bev;
 }
 
+struct udp_dns_ctx {
+	uint32_t stream_id;
+	int cancelled;
+};
+
 static void udp_local_dns_cb(int errcode, struct addrinfo *addr, void *ptr)
 {
-	struct proxy_client *client = ptr;
+	struct udp_dns_ctx *dctx = ptr;
+	if (!dctx) {
+		if (addr) evutil_freeaddrinfo(addr);
+		return;
+	}
+	uint32_t sid = dctx->stream_id;
+	int cancelled = dctx->cancelled;
+	free(dctx);
+
+	if (cancelled || errcode == EVUTIL_EAI_CANCEL) {
+		if (addr) evutil_freeaddrinfo(addr);
+		return;
+	}
+
+	struct proxy_client *client = get_proxy_client(sid);
 	if (!client) {
 		if (addr) evutil_freeaddrinfo(addr);
 		return;
 	}
 	client->udp_dns_req = NULL;
+	client->udp_dns_ctx = NULL;
 	if (errcode != 0 || !addr) {
 		debug(LOG_ERR, "Async DNS resolution failed for %s: %s",
 		      (client->ps && client->ps->local_ip) ? client->ps->local_ip : "unknown",
 		      evutil_gai_strerror(errcode));
+		clear_udp_dns_pending(client);
 		return;
 	}
 	for (struct addrinfo *ai = addr; ai; ai = ai->ai_next) {
@@ -552,8 +573,17 @@ static int setup_local_connection(struct proxy_client *client)
 					memset(&hints, 0, sizeof(hints));
 					hints.ai_family = AF_INET;
 					hints.ai_socktype = SOCK_DGRAM;
-					client->udp_dns_req = evdns_getaddrinfo(ctl->dnsbase, ps->local_ip, NULL,
-									       &hints, udp_local_dns_cb, client);
+					struct udp_dns_ctx *dctx = calloc(1, sizeof(*dctx));
+					if (dctx) {
+						dctx->stream_id = client->stream_id;
+						client->udp_dns_ctx = dctx;
+						client->udp_dns_req = evdns_getaddrinfo(ctl->dnsbase, ps->local_ip, NULL,
+										       &hints, udp_local_dns_cb, dctx);
+						if (!client->udp_dns_req) {
+							free(dctx);
+							client->udp_dns_ctx = NULL;
+						}
+					}
 				} else {
 					debug(LOG_ERR, "Failed to resolve UDP local IP/host: %s", ps->local_ip);
 				}
@@ -857,6 +887,10 @@ free_proxy_client(struct proxy_client *client)
 		client->decomp_buf = NULL;
 	}
 	if (client->udp_dns_req) {
+		if (client->udp_dns_ctx) {
+			((struct udp_dns_ctx *)client->udp_dns_ctx)->cancelled = 1;
+			client->udp_dns_ctx = NULL;
+		}
 		evdns_getaddrinfo_cancel(client->udp_dns_req);
 		client->udp_dns_req = NULL;
 	}

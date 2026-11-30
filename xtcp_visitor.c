@@ -524,18 +524,19 @@ static void xtcp_handle_nat_hole_resp_impl(struct xtcp_session *sess,
 	strncpy(sess->sid, resp->sid ? resp->sid : "", sizeof(sess->sid) - 1);
 
 	/* Store candidate and assisted addresses for probe sending */
-	for (int i = 0; i < resp->candidate_addrs_count && i < MAX_CANDIDATE_ADDRS; i++) {
-		sess->candidate_addrs[i] = strdup(resp->candidate_addrs[i]);
+	int cand_cnt = 0;
+	for (int i = 0; i < resp->candidate_addrs_count && cand_cnt < MAX_CANDIDATE_ADDRS; i++) {
+		if (resp->candidate_addrs[i])
+			sess->candidate_addrs[cand_cnt++] = strdup(resp->candidate_addrs[i]);
 	}
-	/* store the clamped count, never the server-supplied one */
-	sess->candidate_addrs_count = resp->candidate_addrs_count > MAX_CANDIDATE_ADDRS ?
-		MAX_CANDIDATE_ADDRS : resp->candidate_addrs_count;
+	sess->candidate_addrs_count = cand_cnt;
 
-	for (int i = 0; i < resp->assisted_addrs_count && i < MAX_CANDIDATE_ADDRS; i++) {
-		sess->assisted_addrs[i] = strdup(resp->assisted_addrs[i]);
+	int ass_cnt = 0;
+	for (int i = 0; i < resp->assisted_addrs_count && ass_cnt < MAX_CANDIDATE_ADDRS; i++) {
+		if (resp->assisted_addrs[i])
+			sess->assisted_addrs[ass_cnt++] = strdup(resp->assisted_addrs[i]);
 	}
-	sess->assisted_addrs_count = resp->assisted_addrs_count > MAX_CANDIDATE_ADDRS ?
-		MAX_CANDIDATE_ADDRS : resp->assisted_addrs_count;
+	sess->assisted_addrs_count = ass_cnt;
 
 	/* Parse detect behavior */
 	sess->is_sender = (resp->behavior_role && strcmp(resp->behavior_role, "sender") == 0);
@@ -837,7 +838,7 @@ static void xtcp_udp_recv_cb(evutil_socket_t fd, short events, void *ctx)
 	}
 
 	/* Verify SID matches */
-	if (sid_msg.sid && strcmp(sid_msg.sid, sess->sid) != 0) {
+	if (!sid_msg.sid || strcmp(sid_msg.sid, sess->sid) != 0) {
 		debug(LOG_WARNING, "XTCP: SID mismatch: got '%s', expected '%s'",
 		      sid_msg.sid, sess->sid);
 		nathole_sid_msg_free(&sid_msg);
@@ -1008,6 +1009,13 @@ static void xtcp_tunnel_udp_recv_cb(evutil_socket_t fd, short events, void *ctx)
 			     (struct sockaddr *)&from, &from_len);
 	if (n <= 0) return;
 
+	if (from.sin_family != AF_INET ||
+	    from.sin_addr.s_addr != sess->peer_addr.sin_addr.s_addr ||
+	    from.sin_port != sess->peer_addr.sin_port) {
+		debug(LOG_WARNING, "XTCP: ignoring raw UDP packet from unexpected peer");
+		return;
+	}
+
 	/* Append to reassembly buffer */
 	if (sess->udp_recv_len + n <= sizeof(sess->udp_recv_buf)) {
 		memcpy(sess->udp_recv_buf + sess->udp_recv_len, buf, n);
@@ -1086,6 +1094,11 @@ static void xtcp_enter_tunnel(struct xtcp_session *sess)
 	/* Initialize tunnel encryption if configured */
 	if (sess->vi->conf->use_encryption && sess->secret_key) {
 		sess->encoder = new_coder(sess->secret_key, "xtcp-tunnel");
+		if (!sess->encoder) {
+			debug(LOG_ERR, "XTCP: failed to create tunnel encoder");
+			xtcp_cleanup(sess);
+			return;
+		}
 		sess->decoder = NULL; /* Created per-packet with received IV */
 		sess->use_encryption = 1;
 		debug(LOG_INFO, "XTCP: tunnel encryption enabled (AES-128-CFB)");
@@ -1147,49 +1160,55 @@ static void xtcp_user_read_cb(struct bufferevent *bev, void *ctx)
 	}
 #endif
 
-	/* Fallback: raw UDP with framing */
-	uint8_t *data = evbuffer_pullup(input, len);
-	if (data && len > 0) {
-		if (len > 65535) len = 65535;
+	/* Fallback: raw UDP with framing (chunked to fit UDP MTU and uint16_t frame_len) */
+	while ((len = evbuffer_get_length(input)) > 0) {
+		size_t chunk_len = len > 1400 ? 1400 : len;
+		uint8_t *data = evbuffer_pullup(input, (ssize_t)chunk_len);
+		if (!data) break;
 
-		uint8_t frame[65537];
+		uint8_t frame[1500];
 		uint16_t frame_len;
 		size_t payload_len;
 
-		if (sess->use_encryption && sess->encoder) {
+		if (sess->use_encryption) {
+			if (!sess->encoder) {
+				debug(LOG_ERR, "XTCP: missing encoder for encrypted tunnel");
+				break;
+			}
 			/* Encrypt data: IV(16) + encrypted_data */
 			uint8_t *enc_data = NULL;
 			RAND_bytes(sess->encoder->iv, 16);
-			size_t enc_len = encrypt_data(data, len, sess->encoder, &enc_data);
-			if (enc_len > 0 && enc_data) {
-				/* Frame: [2-byte len][16-byte IV][encrypted data] */
-				payload_len = 16 + enc_len;
-				frame_len = htons((uint16_t)payload_len);
-				memcpy(frame, &frame_len, 2);
-				memcpy(frame + 2, sess->encoder->iv, 16);
-				memcpy(frame + 18, enc_data, enc_len);
+			crypto_reset_cipher_ctx(sess->encoder);
+			size_t enc_len = encrypt_data(data, chunk_len, sess->encoder, &enc_data);
+			if (enc_len == 0 || !enc_data || 16 + enc_len + 2 > sizeof(frame)) {
+				debug(LOG_ERR, "XTCP: encrypt failed");
 				free(enc_data);
-			} else {
-				debug(LOG_WARNING, "XTCP: encrypt failed, sending plaintext");
-				frame_len = htons((uint16_t)len);
-				memcpy(frame, &frame_len, 2);
-				memcpy(frame + 2, data, len);
-				payload_len = len;
+				break;
 			}
-		} else {
-			frame_len = htons((uint16_t)len);
+			/* Frame: [2-byte len][16-byte IV][encrypted data] */
+			payload_len = 16 + enc_len;
+			frame_len = htons((uint16_t)payload_len);
 			memcpy(frame, &frame_len, 2);
-			memcpy(frame + 2, data, len);
-			payload_len = len;
+			memcpy(frame + 2, sess->encoder->iv, 16);
+			memcpy(frame + 18, enc_data, enc_len);
+			free(enc_data);
+		} else {
+			frame_len = htons((uint16_t)chunk_len);
+			memcpy(frame, &frame_len, 2);
+			memcpy(frame + 2, data, chunk_len);
+			payload_len = chunk_len;
 		}
 
 		ssize_t sent = sendto(sess->udp_fd, frame, payload_len + 2, 0,
 			      (struct sockaddr *)&sess->peer_addr,
 			      sizeof(sess->peer_addr));
-		if (sent > 2) {
-			evbuffer_drain(input, (size_t)(sent - 2));
-		} else if (sent < 0) {
-			debug(LOG_WARNING, "XTCP: sendto failed: %s", strerror(errno));
+		if (sent == (ssize_t)(payload_len + 2)) {
+			evbuffer_drain(input, chunk_len);
+		} else {
+			if (sent < 0) {
+				debug(LOG_WARNING, "XTCP: sendto failed: %s", strerror(errno));
+			}
+			break;
 		}
 	}
 }
@@ -1217,24 +1236,27 @@ static void xtcp_process_udp_frame(struct xtcp_session *sess)
 		uint8_t *payload = sess->udp_recv_buf + 2;
 		size_t payload_len = frame_len;
 
-		if (sess->use_encryption && frame_len > 16) {
-			/* Decrypt: first 16 bytes are IV, rest is encrypted data */
-			uint8_t *dec_data = NULL;
-			struct frp_coder decoder;
-			memcpy(decoder.key, sess->encoder ? sess->encoder->key : decoder.key, 16);
-			memcpy(decoder.iv, payload, 16);
-			decoder.salt = NULL;
-			decoder.token = NULL;
-
-			size_t dec_len = decrypt_data(payload + 16, payload_len - 16,
-						      &decoder, &dec_data);
-			if (dec_len > 0 && dec_data) {
-				struct evbuffer *output = bufferevent_get_output(sess->user_bev);
-				evbuffer_add(output, dec_data, dec_len);
-				free(dec_data);
-				debug(LOG_DEBUG, "XTCP: relayed %zu bytes (decrypted) UDP→TCP", dec_len);
+		if (sess->use_encryption) {
+			if (!sess->encoder || frame_len <= 16) {
+				debug(LOG_WARNING, "XTCP: dropping invalid encrypted frame (len=%u)", frame_len);
 			} else {
-				debug(LOG_WARNING, "XTCP: decrypt failed for frame (len=%u)", frame_len);
+				/* Decrypt: first 16 bytes are IV, rest is encrypted data */
+				uint8_t *dec_data = NULL;
+				struct frp_coder decoder = {0};
+				memcpy(decoder.key, sess->encoder->key, 16);
+				memcpy(decoder.iv, payload, 16);
+
+				size_t dec_len = decrypt_data(payload + 16, payload_len - 16,
+							      &decoder, &dec_data);
+				crypto_reset_cipher_ctx(&decoder);
+				if (dec_len > 0 && dec_data) {
+					struct evbuffer *output = bufferevent_get_output(sess->user_bev);
+					evbuffer_add(output, dec_data, dec_len);
+					free(dec_data);
+					debug(LOG_DEBUG, "XTCP: relayed %zu bytes (decrypted) UDP→TCP", dec_len);
+				} else {
+					debug(LOG_WARNING, "XTCP: decrypt failed for frame (len=%u)", frame_len);
+				}
 			}
 		} else {
 			struct evbuffer *output = bufferevent_get_output(sess->user_bev);

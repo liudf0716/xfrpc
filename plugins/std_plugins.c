@@ -89,11 +89,9 @@ static void http_proxy_close(struct std_plugin_ctx *ctx)
 		bufferevent_free(ctx->remote_bev);
 		ctx->remote_bev = NULL;
 	}
-	if (ctx->client) {
-		ctx->client->visitor_ctx = NULL;
-	}
 	if (ctx->pair_bev) {
 		bufferevent_setcb(ctx->pair_bev, NULL, NULL, NULL, NULL);
+		bufferevent_flush(ctx->pair_bev, EV_WRITE, BEV_FINISHED);
 	}
 }
 
@@ -131,7 +129,7 @@ static void hp_remote_event_cb(struct bufferevent *bev, short what, void *arg)
 				evbuffer_add_buffer(bufferevent_get_output(ctx->pair_bev), in);
 		}
 		http_proxy_close(ctx);
-		if (ctx->client && ctx->client->stream_id) {
+		if (!ctx->pair_bev && ctx->client && ctx->client->stream_id) {
 			del_proxy_client_by_stream_id(ctx->client->stream_id);
 		}
 	}
@@ -328,6 +326,20 @@ static const char *guess_mime_type(const char *path)
 	return "application/octet-stream";
 }
 
+static void add_html_escaped(struct evbuffer *buf, const char *s)
+{
+	for (const char *p = s; p && *p; p++) {
+		switch (*p) {
+		case '&':  evbuffer_add(buf, "&amp;", 5); break;
+		case '<':  evbuffer_add(buf, "&lt;", 4); break;
+		case '>':  evbuffer_add(buf, "&gt;", 4); break;
+		case '"':  evbuffer_add(buf, "&quot;", 6); break;
+		case '\'': evbuffer_add(buf, "&#39;", 5); break;
+		default:   evbuffer_add(buf, p, 1); break;
+		}
+	}
+}
+
 static void sf_pair_read_cb(struct bufferevent *bev, void *arg)
 {
 	struct std_plugin_ctx *ctx = (struct std_plugin_ctx *)arg;
@@ -351,6 +363,7 @@ static void sf_pair_read_cb(struct bufferevent *bev, void *arg)
 			"WWW-Authenticate: Basic realm=\"frp\"\r\n"
 			"Content-Length: 0\r\nConnection: close\r\n\r\n";
 		bufferevent_write(bev, unauth, sizeof(unauth) - 1);
+		bufferevent_flush(bev, EV_WRITE, BEV_FINISHED);
 		free(hdr);
 		return;
 	}
@@ -378,16 +391,20 @@ static void sf_pair_read_cb(struct bufferevent *bev, void *arg)
 	if (!ps->s_root_dir || !realpath(ps->s_root_dir, root_real)) {
 		static const char nf[] = "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot Found";
 		bufferevent_write(bev, nf, sizeof(nf) - 1);
+		bufferevent_flush(bev, EV_WRITE, BEV_FINISHED);
 		return;
 	}
 
 	char candidate[PATH_MAX + 1028];
 	snprintf(candidate, sizeof(candidate), "%s/%s", root_real, rel);
 	char target_real[PATH_MAX];
+	size_t rlen = strlen(root_real);
 	if (!realpath(candidate, target_real) ||
-	    strncmp(target_real, root_real, strlen(root_real)) != 0) {
+	    strncmp(target_real, root_real, rlen) != 0 ||
+	    (rlen > 1 && target_real[rlen] != '/' && target_real[rlen] != '\0')) {
 		static const char nf[] = "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot Found";
 		bufferevent_write(bev, nf, sizeof(nf) - 1);
+		bufferevent_flush(bev, EV_WRITE, BEV_FINISHED);
 		return;
 	}
 
@@ -395,6 +412,7 @@ static void sf_pair_read_cb(struct bufferevent *bev, void *arg)
 	if (stat(target_real, &st) != 0) {
 		static const char nf[] = "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot Found";
 		bufferevent_write(bev, nf, sizeof(nf) - 1);
+		bufferevent_flush(bev, EV_WRITE, BEV_FINISHED);
 		return;
 	}
 
@@ -407,15 +425,20 @@ static void sf_pair_read_cb(struct bufferevent *bev, void *arg)
 			st = ist;
 		} else {
 			struct evbuffer *body = evbuffer_new();
-			evbuffer_add_printf(body, "<html><body><h3>Index of /%s</h3><ul>", rel);
+			evbuffer_add_printf(body, "<html><body><h3>Index of /");
+			add_html_escaped(body, rel);
+			evbuffer_add_printf(body, "</h3><ul>");
 			DIR *d = opendir(target_real);
 			if (d) {
 				struct dirent *ent;
 				while ((ent = readdir(d)) != NULL) {
 					if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0)
 						continue;
-					evbuffer_add_printf(body, "<li><a href=\"%s\">%s</a></li>",
-					                    ent->d_name, ent->d_name);
+					evbuffer_add(body, "<li><a href=\"", 13);
+					add_html_escaped(body, ent->d_name);
+					evbuffer_add(body, "\">", 2);
+					add_html_escaped(body, ent->d_name);
+					evbuffer_add(body, "</a></li>", 9);
 				}
 				closedir(d);
 			}
@@ -429,6 +452,7 @@ static void sf_pair_read_cb(struct bufferevent *bev, void *arg)
 				evbuffer_add_buffer(out, body);
 			}
 			evbuffer_free(body);
+			bufferevent_flush(bev, EV_WRITE, BEV_FINISHED);
 			return;
 		}
 	}
@@ -437,6 +461,7 @@ static void sf_pair_read_cb(struct bufferevent *bev, void *arg)
 	if (ffd < 0) {
 		static const char nf[] = "HTTP/1.1 403 Forbidden\r\nContent-Length: 9\r\nConnection: close\r\n\r\nForbidden";
 		bufferevent_write(bev, nf, sizeof(nf) - 1);
+		bufferevent_flush(bev, EV_WRITE, BEV_FINISHED);
 		return;
 	}
 
@@ -450,6 +475,7 @@ static void sf_pair_read_cb(struct bufferevent *bev, void *arg)
 	} else {
 		close(ffd);
 	}
+	bufferevent_flush(bev, EV_WRITE, BEV_FINISHED);
 }
 
 int std_plugin_setup(struct proxy_client *client)

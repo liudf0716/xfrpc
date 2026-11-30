@@ -832,6 +832,12 @@ int process_data(struct bufferevent *bev, struct tmux_stream *stream,
     }
 
 out_flags: ;
+    stream = get_stream_by_id(stream_id);
+    if (!stream || !get_main_control() || !get_main_control()->connect_bev) {
+        debug(LOG_DEBUG, "Stream %u no longer exists before out_flags", stream_id);
+        return orig_length;
+    }
+    pc = get_proxy_client(stream_id);
     struct bufferevent *bout = get_main_control()->connect_bev;
     if (bytes_processed != orig_length) {
         debug(LOG_ERR,

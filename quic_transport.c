@@ -98,6 +98,8 @@ struct quic_ctx {
 
 	/* Streams */
 	struct quic_stream  streams[QUIC_MAX_STREAMS];
+	int                 in_callback;
+	bool                pending_free;
 	int                 stream_count;
 
 	/* State */
@@ -537,6 +539,7 @@ static void udp_read_cb(evutil_socket_t fd, short events, void *ctx)
 	ngtcp2_pkt_info pi;
 	memset(&pi, 0, sizeof(pi));
 
+	qc->in_callback++;
 	int rv = ngtcp2_conn_read_pkt(qc->conn, &path, &pi,
 				      buf, (size_t)n, timestamp_ns());
 	if (rv != 0) {
@@ -545,15 +548,25 @@ static void udp_read_cb(evutil_socket_t fd, short events, void *ctx)
 			debug(LOG_INFO, "QUIC: connection draining");
 			if (qc->cbs.on_conn_close)
 				qc->cbs.on_conn_close(0, qc->cbs.user_data);
-			return;
+		} else {
+			debug(LOG_WARNING, "QUIC: read_pkt error: %s",
+			      ngtcp2_strerror(rv));
 		}
-		debug(LOG_WARNING, "QUIC: read_pkt error: %s",
-		      ngtcp2_strerror(rv));
+		qc->in_callback--;
+		if (qc->in_callback == 0 && qc->pending_free) {
+			quic_ctx_free(qc);
+		}
 		return;
 	}
 
 	/* Flush any pending output (ACKs, crypto, stream data) */
-	quic_flush_write(qc);
+	if (!qc->pending_free) {
+		quic_flush_write(qc);
+	}
+	qc->in_callback--;
+	if (qc->in_callback == 0 && qc->pending_free) {
+		quic_ctx_free(qc);
+	}
 }
 
 static void timer_cb(evutil_socket_t fd, short events, void *ctx)
@@ -561,8 +574,15 @@ static void timer_cb(evutil_socket_t fd, short events, void *ctx)
 	struct quic_ctx *qc = ctx;
 	(void)fd; (void)events;
 
+	qc->in_callback++;
 	ngtcp2_conn_handle_expiry(qc->conn, timestamp_ns());
-	quic_flush_write(qc);
+	if (!qc->pending_free) {
+		quic_flush_write(qc);
+	}
+	qc->in_callback--;
+	if (qc->in_callback == 0 && qc->pending_free) {
+		quic_ctx_free(qc);
+	}
 
 	/* Re-arm timer */
 	struct timeval tv;
@@ -914,6 +934,12 @@ void quic_ctx_free(struct quic_ctx *qc)
 {
 	if (!qc)
 		return;
+
+	if (qc->in_callback > 0) {
+		qc->pending_free = true;
+		qc->draining = true;
+		return;
+	}
 
 	debug(LOG_INFO, "QUIC: destroying context");
 

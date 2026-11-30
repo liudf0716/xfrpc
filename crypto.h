@@ -23,6 +23,7 @@ struct frp_coder {
 	uint8_t     iv[16];     /**< Initialization vector */
 	char        *token;     /**< Authentication token */
 	int         iv_sent;    /**< Whether IV has been sent (golib compat) */
+	void        *cipher_ctx;/**< Per-coder EVP_CIPHER_CTX */
 };
 
 /**
@@ -126,6 +127,12 @@ size_t get_block_size(void);
  * @param encoder Pointer to encoder structure
  */
 void free_encoder(struct frp_coder *encoder);
+
+/**
+ * @brief Reset and free per-coder cipher context so next call re-initializes with current key/IV
+ * @param coder Pointer to coder structure
+ */
+void crypto_reset_cipher_ctx(struct frp_coder *coder);
 
 /**
  * @brief Free EVP cipher context

@@ -1343,15 +1343,19 @@ static int parse_json_string_array(struct json_object *jobj, const char *key,
 	char **arr = calloc(count, sizeof(char *));
 	if (!arr) return -1;
 
+	int out_idx = 0;
 	for (int i = 0; i < count; i++) {
 		struct json_object *item = json_object_array_get_idx(jarr, i);
 		const char *str = item ? json_object_get_string(item) : NULL;
-		if (str)
-			arr[i] = strdup(str);
+		if (str) {
+			arr[out_idx] = strdup(str);
+			if (arr[out_idx])
+				out_idx++;
+		}
 	}
 
 	*out_arr = arr;
-	*out_count = count;
+	*out_count = out_idx;
 	return 0;
 }
 
@@ -1410,6 +1414,8 @@ struct nathole_resp_msg *nathole_resp_unmarshal(const char *json_str)
 		struct json_object *jports = NULL;
 		if (json_object_object_get_ex(jbeh, "candidate_ports", &jports) && jports) {
 			int pc = json_object_array_length(jports);
+			if (pc > MAX_PARSED_ADDRS)
+				pc = MAX_PARSED_ADDRS;
 			if (pc > 0) {
 				resp->candidate_ports_from = calloc(pc, sizeof(int));
 				resp->candidate_ports_to = calloc(pc, sizeof(int));

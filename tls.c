@@ -209,33 +209,33 @@ struct bufferevent *tls_wrap_bev(struct event_base *base, struct bufferevent *be
 
 	/* Set SNI hostname for server certificate verification */
 	struct common_conf *conf = get_common_config();
-	const char *sni_host = conf->tls_server_name ? conf->tls_server_name : conf->server_addr;
-	if (sni_host && !conf->tls_server_name) {
-		/* Only set SNI for hostname (not raw IP) */
-		struct in_addr addr;
-		if (inet_pton(AF_INET, sni_host, &addr) != 1) {
-			/* Not an IP, treat as hostname */
-			SSL_set_tlsext_host_name(ssl, sni_host);
-			debug(LOG_DEBUG, "[TLS] SNI set to: %s", sni_host);
-		}
-	} else if (conf->tls_server_name) {
-		SSL_set_tlsext_host_name(ssl, conf->tls_server_name);
-		debug(LOG_DEBUG, "[TLS] SNI set to: %s", conf->tls_server_name);
-	}
+	const char *sni_host = (conf->tls_server_name && conf->tls_server_name[0] != '\0')
+		? conf->tls_server_name : conf->server_addr;
 
 	/* Set hostname or IP SAN for verification */
 	SSL_set_hostflags(ssl, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
-	if (sni_host) {
+	if (sni_host && sni_host[0] != '\0') {
 		struct in_addr addr4;
 		struct in6_addr addr6;
 		int is_ip = (inet_pton(AF_INET, sni_host, &addr4) == 1 ||
-					inet_pton(AF_INET6, sni_host, &addr6) == 1);
+			     inet_pton(AF_INET6, sni_host, &addr6) == 1);
 		if (!is_ip) {
-			SSL_set1_host(ssl, sni_host);
+			SSL_set_tlsext_host_name(ssl, sni_host);
+			debug(LOG_DEBUG, "[TLS] SNI set to: %s", sni_host);
+			if (SSL_set1_host(ssl, sni_host) != 1) {
+				debug(LOG_ERR, "[TLS] SSL_set1_host failed for %s", sni_host);
+				SSL_free(ssl);
+				evutil_closesocket(fd);
+				return NULL;
+			}
 		} else {
 			X509_VERIFY_PARAM *param = SSL_get0_param(ssl);
-			if (param)
-				X509_VERIFY_PARAM_set1_ip_asc(param, sni_host);
+			if (!param || X509_VERIFY_PARAM_set1_ip_asc(param, sni_host) != 1) {
+				debug(LOG_ERR, "[TLS] X509_VERIFY_PARAM_set1_ip_asc failed for %s", sni_host);
+				SSL_free(ssl);
+				evutil_closesocket(fd);
+				return NULL;
+			}
 		}
 	}
 

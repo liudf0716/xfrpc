@@ -16,6 +16,7 @@
 #include <errno.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
+#include <arpa/inet.h>
 #include <netdb.h>
 #include <openssl/ssl.h>
 #include <openssl/err.h>
@@ -54,21 +55,32 @@ static int parse_url(const char *url, struct parsed_url *out)
 		return -1;
 	}
 
-	/* Parse host:port/path */
+	/* Parse host:port/path (supports [IPv6]:port/path) */
 	const char *slash = strchr(p, '/');
-	const char *colon = strchr(p, ':');
-
-	if (colon && (!slash || colon < slash)) {
-		int host_len = colon - p;
-		if (host_len >= (int)sizeof(out->host)) return -1;
-		memcpy(out->host, p, host_len);
+	if (*p == '[') {
+		const char *rb = strchr(p + 1, ']');
+		if (!rb || (slash && rb > slash)) return -1;
+		int host_len = (int)(rb - (p + 1));
+		if (host_len <= 0 || host_len >= (int)sizeof(out->host)) return -1;
+		memcpy(out->host, p + 1, host_len);
 		out->host[host_len] = '\0';
-		out->port = atoi(colon + 1);
+		if (rb[1] == ':') {
+			out->port = atoi(rb + 2);
+		}
 	} else {
-		int host_len = slash ? (int)(slash - p) : (int)strlen(p);
-		if (host_len >= (int)sizeof(out->host)) return -1;
-		memcpy(out->host, p, host_len);
-		out->host[host_len] = '\0';
+		const char *colon = strchr(p, ':');
+		if (colon && (!slash || colon < slash)) {
+			int host_len = (int)(colon - p);
+			if (host_len <= 0 || host_len >= (int)sizeof(out->host)) return -1;
+			memcpy(out->host, p, host_len);
+			out->host[host_len] = '\0';
+			out->port = atoi(colon + 1);
+		} else {
+			int host_len = slash ? (int)(slash - p) : (int)strlen(p);
+			if (host_len <= 0 || host_len >= (int)sizeof(out->host)) return -1;
+			memcpy(out->host, p, host_len);
+			out->host[host_len] = '\0';
+		}
 	}
 
 	if (slash) {
@@ -320,6 +332,7 @@ char *oidc_fetch_token(const char *token_endpoint_url,
 			close(fd);
 			return NULL;
 		}
+		SSL_CTX_set_min_proto_version(ssl_ctx, TLS1_2_VERSION);
 		if (insecure_skip_verify) {
 			SSL_CTX_set_verify(ssl_ctx, SSL_VERIFY_NONE, NULL);
 		} else {
@@ -344,9 +357,29 @@ char *oidc_fetch_token(const char *token_endpoint_url,
 			return NULL;
 		}
 		SSL_set_fd(ssl, fd);
-		SSL_set_tlsext_host_name(ssl, url.host);
-		if (!insecure_skip_verify)
-			SSL_set1_host(ssl, url.host);
+		{
+			struct in_addr addr4;
+			struct in6_addr addr6;
+			int is_ip = (inet_pton(AF_INET, url.host, &addr4) == 1 ||
+				     inet_pton(AF_INET6, url.host, &addr6) == 1);
+			if (!is_ip) {
+				SSL_set_tlsext_host_name(ssl, url.host);
+				if (!insecure_skip_verify && SSL_set1_host(ssl, url.host) != 1) {
+					SSL_free(ssl);
+					SSL_CTX_free(ssl_ctx);
+					close(fd);
+					return NULL;
+				}
+			} else if (!insecure_skip_verify) {
+				X509_VERIFY_PARAM *param = SSL_get0_param(ssl);
+				if (!param || X509_VERIFY_PARAM_set1_ip_asc(param, url.host) != 1) {
+					SSL_free(ssl);
+					SSL_CTX_free(ssl_ctx);
+					close(fd);
+					return NULL;
+				}
+			}
+		}
 		if (SSL_connect(ssl) != 1) {
 			debug(LOG_ERR, "OIDC: TLS handshake failed");
 			SSL_free(ssl);

@@ -286,17 +286,24 @@ static void visitor_frps_recv_cb(struct bufferevent *bev, void *ctx)
 		memcpy(&resp_hdr, evbuffer_pullup(input, sizeof(struct msg_hdr)), sizeof(struct msg_hdr));
 
 		uint64_t data_len = msg_ntoh(resp_hdr.length);
+		if (data_len > 65536) {
+			debug(LOG_ERR, "Visitor [%s]: response frame too large (%llu)",
+				sess->conf->visitor_name, (unsigned long long)data_len);
+			visitor_session_free(sess);
+			return;
+		}
 		size_t frame_total = sizeof(struct msg_hdr) + (size_t)data_len;
 
 		if (len < frame_total) return;
 
 		/* Pull the full frame */
-		char *frame = malloc(frame_total);
+		char *frame = malloc(frame_total + 1);
 		if (!frame) {
 			visitor_session_free(sess);
 			return;
 		}
 		evbuffer_remove(input, frame, frame_total);
+		frame[frame_total] = '\0';
 
 		/* Parse response JSON */
 		char *resp_json = frame + sizeof(struct msg_hdr);
@@ -479,11 +486,11 @@ static void sudp_pair_read_cb(struct bufferevent *bev, void *ctx)
 	struct evbuffer *raw_in = bufferevent_get_input(bev);
 	struct evbuffer *in = raw_in;
 	if (sess->client && (sess->client->use_encryption || sess->client->use_compression)) {
-		if (!sess->client->decomp_buf)
-			sess->client->decomp_buf = evbuffer_new();
-		if (!sess->client->decomp_buf) return;
-		proxy_crypto_decode_evbuffer(sess->client, raw_in, sess->client->decomp_buf);
-		in = sess->client->decomp_buf;
+		if (!sess->client->udp_rx_buf)
+			sess->client->udp_rx_buf = evbuffer_new();
+		if (!sess->client->udp_rx_buf) return;
+		proxy_crypto_decode_evbuffer(sess->client, raw_in, sess->client->udp_rx_buf);
+		in = sess->client->udp_rx_buf;
 	}
 
 	if (wire_protocol_is_v2()) {
@@ -816,8 +823,8 @@ static void visitor_start_session(struct event_base *base,
 		debug(LOG_DEBUG, "Visitor [%s]: using direct (non-mux) connection",
 			vi->conf->visitor_name);
 
-		/* Reuse proxy_client for session tracking */
-		free(client);
+		/* Remove unused proxy_client from global hash tables */
+		del_proxy_client_by_stream_id(client->stream_id);
 		sess->client = NULL;
 
 		/* Build NewVisitorConn JSON */

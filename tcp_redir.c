@@ -161,12 +161,17 @@ static int setup_server_address(struct tcp_redir_service *trs, const char *serve
     if (is_valid_ip_address(server_addr)) {
         trs->server_addr.sin_addr.s_addr = inet_addr(server_addr);
     } else {
-        struct hostent *host = gethostbyname(server_addr);
-        if (!host || host->h_addrtype != AF_INET) {
+        struct addrinfo hints, *res = NULL;
+        memset(&hints, 0, sizeof(hints));
+        hints.ai_family = AF_INET;
+        hints.ai_socktype = SOCK_STREAM;
+        if (getaddrinfo(server_addr, NULL, &hints, &res) != 0 || !res) {
             debug(LOG_ERR, "Invalid host or unsupported address type (only IPv4 supported)");
+            if (res) freeaddrinfo(res);
             return -1;
         }
-        trs->server_addr.sin_addr.s_addr = *(unsigned long *)host->h_addr_list[0];
+        trs->server_addr.sin_addr = ((struct sockaddr_in *)res->ai_addr)->sin_addr;
+        freeaddrinfo(res);
     }
     return 0;
 }

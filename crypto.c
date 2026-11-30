@@ -43,31 +43,31 @@ static struct frp_coder *main_encoder = NULL;
 static struct frp_coder *main_decoder = NULL;
 
 /**
- * Persistent encryption context for improved performance
- * Reused across multiple encrypt_data() calls
- */
-static EVP_CIPHER_CTX *enc_ctx = NULL;
-
-/**
- * Persistent decryption context for improved performance
- * Reused across multiple decrypt_data() calls
- */
-static EVP_CIPHER_CTX *dec_ctx = NULL;
-
-/**
  * @brief Frees all resources associated with a frp_coder structure
  *
  * This helper function safely deallocates the memory used by a frp_coder
- * structure and its members (salt and token).
+ * structure and its members (salt, token, and cipher_ctx).
  *
  * @param coder Pointer to the frp_coder structure to be freed
  */
 static void free_frp_coder(struct frp_coder *coder)
 {
 	if (!coder) return;
+	if (coder->cipher_ctx) {
+		EVP_CIPHER_CTX_free((EVP_CIPHER_CTX *)coder->cipher_ctx);
+		coder->cipher_ctx = NULL;
+	}
 	SAFE_FREE(coder->salt);
 	SAFE_FREE(coder->token);
 	SAFE_FREE(coder);
+}
+
+void crypto_reset_cipher_ctx(struct frp_coder *coder)
+{
+	if (coder && coder->cipher_ctx) {
+		EVP_CIPHER_CTX_free((EVP_CIPHER_CTX *)coder->cipher_ctx);
+		coder->cipher_ctx = NULL;
+	}
 }
 
 /**
@@ -100,16 +100,6 @@ static void free_all_frp_coders(void)
 void free_crypto_resources(void)
 {
 	free_all_frp_coders();
-
-	if (enc_ctx) {
-		EVP_CIPHER_CTX_free(enc_ctx);
-		enc_ctx = NULL;
-	}
-
-	if (dec_ctx) {
-		EVP_CIPHER_CTX_free(dec_ctx);
-		dec_ctx = NULL;
-	}
 }
 
 /**
@@ -219,12 +209,6 @@ struct frp_coder *init_main_encoder()
 		struct common_conf *c_conf = get_common_config();
 		main_encoder = new_coder(c_conf->auth_token, default_salt);
 	}
-	/* Reset persistent encryption context so it re-initializes with
-	 * the new encoder's key/IV on next encrypt_data() call. */
-	if (enc_ctx) {
-		EVP_CIPHER_CTX_free(enc_ctx);
-		enc_ctx = NULL;
-	}
 	return main_encoder;
 }
 
@@ -254,12 +238,6 @@ struct frp_coder *init_main_decoder(const uint8_t *iv)
 		return NULL;
 	}
 	memcpy(main_decoder->iv, iv, block_size);
-	/* Reset persistent decryption context so it re-initializes with
-	 * the new decoder's key/IV on next decrypt_data() call. */
-	if (dec_ctx) {
-		EVP_CIPHER_CTX_free(dec_ctx);
-		dec_ctx = NULL;
-	}
 	return main_decoder;
 }
 
@@ -399,17 +377,26 @@ size_t encrypt_data(const uint8_t *src_data, size_t srclen,
 	}
 	*ret = outbuf;
 
-	// Initialize or reuse encryption context
-	if (!enc_ctx) {
-		enc_ctx = EVP_CIPHER_CTX_new();
-		if (!enc_ctx) {
+	// Initialize or reuse per-coder encryption context
+	ctx = (EVP_CIPHER_CTX *)encoder->cipher_ctx;
+	if (!ctx) {
+		ctx = EVP_CIPHER_CTX_new();
+		if (!ctx) {
 			debug(LOG_ERR, "Failed to create cipher context");
+			free(outbuf);
+			*ret = NULL;
 			return 0;
 		}
-		EVP_EncryptInit_ex(enc_ctx, EVP_aes_128_cfb(), NULL, 
-						  encoder->key, encoder->iv);
+		if (!EVP_EncryptInit_ex(ctx, EVP_aes_128_cfb(), NULL,
+					encoder->key, encoder->iv)) {
+			debug(LOG_ERR, "EVP_EncryptInit_ex error!");
+			EVP_CIPHER_CTX_free(ctx);
+			free(outbuf);
+			*ret = NULL;
+			return 0;
+		}
+		encoder->cipher_ctx = ctx;
 	}
-	ctx = enc_ctx;
 
 	// Perform encryption
 	if (!EVP_EncryptUpdate(ctx, outbuf, &tmplen, src_data, srclen)) {
@@ -465,17 +452,26 @@ size_t decrypt_data(const uint8_t *enc_data, size_t enclen,
 	}
 	*ret = outbuf;
 
-	// Initialize or reuse decryption context
-	if (!dec_ctx) {
-		dec_ctx = EVP_CIPHER_CTX_new();
-		if (!dec_ctx) {
+	// Initialize or reuse per-coder decryption context
+	ctx = (EVP_CIPHER_CTX *)decoder->cipher_ctx;
+	if (!ctx) {
+		ctx = EVP_CIPHER_CTX_new();
+		if (!ctx) {
 			debug(LOG_ERR, "Failed to create cipher context");
+			free(outbuf);
+			*ret = NULL;
 			return 0;
 		}
-		EVP_DecryptInit_ex(dec_ctx, EVP_aes_128_cfb(), NULL, 
-						  decoder->key, decoder->iv);
+		if (!EVP_DecryptInit_ex(ctx, EVP_aes_128_cfb(), NULL,
+					decoder->key, decoder->iv)) {
+			debug(LOG_ERR, "EVP_DecryptInit_ex error!");
+			EVP_CIPHER_CTX_free(ctx);
+			free(outbuf);
+			*ret = NULL;
+			return 0;
+		}
+		decoder->cipher_ctx = ctx;
 	}
-	ctx = dec_ctx;
 
 	// Perform decryption
 	if (!EVP_DecryptUpdate(ctx, outbuf, &tmplen, enc_data, enclen)) {
@@ -508,9 +504,5 @@ size_t decrypt_data(const uint8_t *enc_data, size_t enclen,
  */
 void free_encoder(struct frp_coder *encoder) 
 {
-	if (encoder) {
-		SAFE_FREE(encoder->token);
-		SAFE_FREE(encoder->salt);
-		SAFE_FREE(encoder);
-	}
+	free_frp_coder(encoder);
 }

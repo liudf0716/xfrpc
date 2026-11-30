@@ -503,7 +503,31 @@ static void qc_sp_read_cb(evutil_socket_t fd, short what, void *arg)
 		if (send_len > iov.iov_len) send_len = iov.iov_len;
 	} else {
 		ssize_t n = read(fd, buf, sizeof(buf));
-		if (n <= 0) { if (n < 0 && errno == EAGAIN) return; return; }
+		if (n == 0) {
+			if (qc->sp_read_ev) event_del(qc->sp_read_ev);
+			if (qc->stream_id >= 0 && qc->conn && !qc->draining) {
+				ngtcp2_path_storage ps;
+				struct sockaddr_in la;
+				socklen_t al = sizeof(la);
+				getsockname(qc->udp_fd, (struct sockaddr *)&la, &al);
+				ngtcp2_path_storage_init(&ps, (struct sockaddr *)&la, al, NULL, 0, NULL);
+				ngtcp2_pkt_info pi;
+				memset(&pi, 0, sizeof(pi));
+				ngtcp2_ssize nw = ngtcp2_conn_writev_stream(
+					qc->conn, &ps.path, &pi,
+					qc->wbuf, sizeof(qc->wbuf), NULL,
+					NGTCP2_WRITE_STREAM_FLAG_FIN,
+					qc->stream_id, NULL, 0, qc_ts());
+				if (nw > 0) send(qc->udp_fd, qc->wbuf, (size_t)nw, 0);
+				qc_write_udp(qc);
+			}
+			return;
+		}
+		if (n < 0) {
+			if (errno != EAGAIN && errno != EINTR && qc->sp_read_ev)
+				event_del(qc->sp_read_ev);
+			return;
+		}
 		send_ptr = buf;
 		send_len = (size_t)n;
 	}
@@ -599,9 +623,27 @@ static void qc_free(struct quic_client_ctx *qc)
 	if (qc->ssl_ctx) SSL_CTX_free(qc->ssl_ctx);
 	if (qc->udp_read_ev) event_free(qc->udp_read_ev);
 	if (qc->timer_ev) event_free(qc->timer_ev);
+	if (qc->hs_timer_ev) {
+		evtimer_del(qc->hs_timer_ev);
+		event_free(qc->hs_timer_ev);
+	}
 	if (qc->sp_read_ev) event_free(qc->sp_read_ev);
 	if (qc->sp_out_buf) evbuffer_free(qc->sp_out_buf);
 	if (qc->quic_out_buf) evbuffer_free(qc->quic_out_buf);
+	for (int i = 0; i < qc->work_stream_count; i++) {
+		if (qc->work_streams[i].read_ev) {
+			event_free(qc->work_streams[i].read_ev);
+			qc->work_streams[i].read_ev = NULL;
+		}
+		if (qc->work_streams[i].sp_fd >= 0) {
+			close(qc->work_streams[i].sp_fd);
+			qc->work_streams[i].sp_fd = -1;
+		}
+		if (qc->work_streams[i].out_buf) {
+			evbuffer_free(qc->work_streams[i].out_buf);
+			qc->work_streams[i].out_buf = NULL;
+		}
+	}
 	if (qc->udp_fd >= 0) close(qc->udp_fd);
 	if (qc->sp_fd >= 0) close(qc->sp_fd);
 	free(qc);
@@ -681,12 +723,17 @@ int quic_connect_to_server(struct event_base *base,
 		char *ca_file = tls_get_ca_file();
 		char *cert_file = tls_get_cert_file();
 		char *key_file = tls_get_key_file();
-		if (ca_file) {
-			if (SSL_CTX_load_verify_locations(qc->ssl_ctx, ca_file, NULL) != 1)
+		SSL_CTX_set_verify(qc->ssl_ctx, SSL_VERIFY_PEER, NULL);
+		if (ca_file && *ca_file) {
+			if (SSL_CTX_load_verify_locations(qc->ssl_ctx, ca_file, NULL) != 1) {
 				debug(LOG_ERR, "QUIC client: failed to load CA: %s", ca_file);
-			else {
-				SSL_CTX_set_verify(qc->ssl_ctx, SSL_VERIFY_PEER, NULL);
-				debug(LOG_INFO, "QUIC client: CA loaded: %s", ca_file);
+				goto fail;
+			}
+			debug(LOG_INFO, "QUIC client: CA loaded: %s", ca_file);
+		} else {
+			if (SSL_CTX_set_default_verify_paths(qc->ssl_ctx) != 1) {
+				debug(LOG_ERR, "QUIC client: failed to load default CA paths");
+				goto fail;
 			}
 		}
 		if (cert_file) {
@@ -707,6 +754,36 @@ int quic_connect_to_server(struct event_base *base,
 	SSL_CTX_set_alpn_protos(qc->ssl_ctx, alpn, sizeof(alpn));
 	qc->ssl = SSL_new(qc->ssl_ctx);
 	if (!qc->ssl) goto fail;
+
+	{
+		const char *sni = tls_get_server_name();
+		if (!sni || !*sni)
+			sni = server_addr;
+		struct in_addr addr4;
+		struct in6_addr addr6;
+		int is_ip = (inet_pton(AF_INET, sni, &addr4) == 1 ||
+			     inet_pton(AF_INET6, sni, &addr6) == 1);
+		if (!is_ip) {
+			if (SSL_set_tlsext_host_name(qc->ssl, sni) != 1) {
+				debug(LOG_ERR, "QUIC client: failed to set SNI: %s", sni);
+				goto fail;
+			}
+#ifndef USE_WOLFSSL
+			if (SSL_set1_host(qc->ssl, sni) != 1) {
+				debug(LOG_ERR, "QUIC client: failed to set verify host: %s", sni);
+				goto fail;
+			}
+#endif
+		} else {
+#ifndef USE_WOLFSSL
+			X509_VERIFY_PARAM *param = SSL_get0_param(qc->ssl);
+			if (!param || X509_VERIFY_PARAM_set1_ip_asc(param, sni) != 1) {
+				debug(LOG_ERR, "QUIC client: failed to set verify IP: %s", sni);
+				goto fail;
+			}
+#endif
+		}
+	}
 
 	/* CIDs */
 	RAND_bytes(qc->scid.data, 8); qc->scid.datalen = 8;
@@ -802,22 +879,9 @@ static void qc_handshake_timer_cb(evutil_socket_t fd, short what, void *arg)
 	qc_write_udp(qc);
 
 	if (qc->draining) {
-		/* Only treat draining as permanent failure when the handshake is
-		 * fully confirmed.  ngtcp2 can enter a transient draining state
-		 * between handshake_done and handshake_confirmed — in that window
-		 * the connection is still recoverable. */
-		if (qc->handshake_confirmed) {
-			debug(LOG_ERR, "QUIC client: connection draining after handshake confirmed");
-			if (qc->hs_cb) qc->hs_cb(NULL, qc->hs_cb_arg);
-			qc_free(qc);
-			return;
-		}
-		/* Transient draining — reset and re-arm timer */
-		debug(LOG_DEBUG, "QUIC client: transient draining (confirmed=%d, done=%d), resetting",
-		      qc->handshake_confirmed, qc->handshake_done);
-		qc->draining = 0;
-		struct timeval hs_interval = { 0, 10000 };
-		evtimer_add(qc->hs_timer_ev, &hs_interval);
+		debug(LOG_ERR, "QUIC client: connection draining during handshake");
+		if (qc->hs_cb) qc->hs_cb(NULL, qc->hs_cb_arg);
+		qc_free(qc);
 		return;
 	}
 
@@ -910,7 +974,31 @@ static void qc_work_sp_read_cb(evutil_socket_t fd, short what, void *arg)
 		if (send_len > iov.iov_len) send_len = iov.iov_len;
 	} else {
 		ssize_t n = read(fd, buf, sizeof(buf));
-		if (n <= 0) { if (n < 0 && errno == EAGAIN) return; return; }
+		if (n == 0) {
+			if (relay->read_ev) event_del(relay->read_ev);
+			if (qc->conn && !qc->draining) {
+				ngtcp2_path_storage ps;
+				struct sockaddr_in la;
+				socklen_t al = sizeof(la);
+				getsockname(qc->udp_fd, (struct sockaddr *)&la, &al);
+				ngtcp2_path_storage_init(&ps, (struct sockaddr *)&la, al, NULL, 0, NULL);
+				ngtcp2_pkt_info pi;
+				memset(&pi, 0, sizeof(pi));
+				ngtcp2_ssize nw = ngtcp2_conn_writev_stream(
+					qc->conn, &ps.path, &pi,
+					qc->wbuf, sizeof(qc->wbuf), NULL,
+					NGTCP2_WRITE_STREAM_FLAG_FIN,
+					relay->stream_id, NULL, 0, qc_ts());
+				if (nw > 0) send(qc->udp_fd, qc->wbuf, (size_t)nw, 0);
+				qc_write_udp(qc);
+			}
+			return;
+		}
+		if (n < 0) {
+			if (errno != EAGAIN && errno != EINTR && relay->read_ev)
+				event_del(relay->read_ev);
+			return;
+		}
 		send_ptr = buf;
 		send_len = (size_t)n;
 	}
@@ -941,6 +1029,10 @@ static void qc_work_sp_read_cb(evutil_socket_t fd, short what, void *arg)
 	if (nw < 0) {
 		debug(LOG_ERR, "QUIC work stream: writev_stream: %s",
 		      ngtcp2_strerror((int)nw));
+		if (!(relay->out_buf && evbuffer_get_length(relay->out_buf) > 0)) {
+			if (!relay->out_buf) relay->out_buf = evbuffer_new();
+			if (relay->out_buf) evbuffer_add(relay->out_buf, send_ptr, send_len);
+		}
 		return;
 	}
 	if (nw > 0) {
@@ -990,13 +1082,25 @@ struct bufferevent *quic_open_work_stream(struct event_base *base)
 		return NULL;
 	}
 
-	/* Register relay */
-	if (qc->work_stream_count >= 64) {
-		debug(LOG_ERR, "QUIC: too many work streams");
-		close(sp[0]); close(sp[1]);
-		return NULL;
+	/* Register relay (reuse closed slots first) */
+	struct work_stream_relay *relay = NULL;
+	int reused = 0;
+	for (int i = 0; i < qc->work_stream_count; i++) {
+		if (qc->work_streams[i].sp_fd < 0 && !qc->work_streams[i].read_ev) {
+			relay = &qc->work_streams[i];
+			reused = 1;
+			break;
+		}
 	}
-	struct work_stream_relay *relay = &qc->work_streams[qc->work_stream_count++];
+	if (!relay) {
+		if (qc->work_stream_count >= 64) {
+			debug(LOG_ERR, "QUIC: too many work streams");
+			close(sp[0]); close(sp[1]);
+			return NULL;
+		}
+		relay = &qc->work_streams[qc->work_stream_count++];
+	}
+	memset(relay, 0, sizeof(*relay));
 	relay->stream_id = sid;
 	relay->sp_fd = sp[0];
 	relay->out_buf = evbuffer_new();
@@ -1007,7 +1111,9 @@ struct bufferevent *quic_open_work_stream(struct event_base *base)
 	if (!sp_ev) {
 		close(sp[0]); close(sp[1]);
 		evbuffer_free(relay->out_buf);
-		qc->work_stream_count--;
+		relay->out_buf = NULL;
+		relay->sp_fd = -1;
+		if (!reused) qc->work_stream_count--;
 		return NULL;
 	}
 	relay->read_ev = sp_ev;

@@ -41,6 +41,7 @@
 #include "quic_client_transport.h"
 #include "wire_v2.h"
 #include "aead_stream.h"
+#include "plugins/std_plugins.h"
 
 static struct control *main_ctl;
 static bool xfrpc_status;
@@ -1155,23 +1156,18 @@ int data_len = (int)msg_hton(msg->length);
     debug(LOG_DEBUG, "Proxy service [%s] [%s:%d] starting work connection. Remaining data length %d",
           sr->proxy_name, ps->local_ip, ps->local_port, remaining_len);
 
-    if (remaining_len > 0) {
-        if (is_udp_proxy(client->ps)) {
-            udp_deliver_tail_bytes(client, (const uint8_t *)(msg->data + msg_hton(msg->length)),
-                                   (size_t)remaining_len);
-        } else {
-            SAFE_FREE(client->data_tail);
-            uint8_t *tail = malloc(remaining_len);
-            if (!tail) {
-                debug(LOG_ERR, "Failed to allocate data tail buffer");
-                start_work_conn_resp_free(sr);
-                return;
-            }
-            memcpy(tail, msg->data + msg_hton(msg->length), remaining_len);
-            client->data_tail = tail;
-            client->data_tail_size = remaining_len;
-            debug(LOG_DEBUG, "Data tail copied (%d bytes)", remaining_len);
+    if (remaining_len > 0 && !is_udp_proxy(client->ps)) {
+        SAFE_FREE(client->data_tail);
+        uint8_t *tail = malloc(remaining_len);
+        if (!tail) {
+            debug(LOG_ERR, "Failed to allocate data tail buffer");
+            start_work_conn_resp_free(sr);
+            return;
         }
+        memcpy(tail, msg->data + msg_hton(msg->length), remaining_len);
+        client->data_tail = tail;
+        client->data_tail_size = remaining_len;
+        debug(LOG_DEBUG, "Data tail copied (%d bytes)", remaining_len);
     }
 
     /* Route XTCP proxies to dedicated NAT hole-punch handler */
@@ -1191,6 +1187,10 @@ int data_len = (int)msg_hton(msg->length);
         return;
     }
     set_client_work_start(client, 1);
+    if (remaining_len > 0 && is_udp_proxy(client->ps)) {
+        udp_deliver_tail_bytes(client, (const uint8_t *)(msg->data + msg_hton(msg->length)),
+                               (size_t)remaining_len);
+    }
     if (is_udp_proxy(client->ps) && client->udp_rx_buf &&
         evbuffer_get_length(client->udp_rx_buf) > 0) {
         process_udp_rx_buf(client);
@@ -1634,6 +1634,9 @@ static void v2_consume_plain_frames(struct tmux_stream *st, void *ctx)
 							debug(LOG_DEBUG, "v2 StartWorkConn: preserved %zu bytes data tail",
 							      st->v2_rx_len);
 							st->v2_rx_len = 0;
+							if (is_std_plugin_proxy(client->ps)) {
+								send_client_data_tail(client);
+							}
 						} else {
 							debug(LOG_ERR, "Failed to allocate memory for v2 data tail (%zu bytes)",
 							      st->v2_rx_len);

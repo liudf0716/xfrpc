@@ -11,6 +11,9 @@
 #include <assert.h>
 #include <errno.h>
 #include <pthread.h>
+#include <unistd.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
 
 #include <event2/http.h>
 
@@ -31,14 +34,14 @@ struct instaloader_param {
 static int
 safe_shell_arg(const char *s)
 {
-    if (!s || !*s)
+    if (!s || !*s || s[0] == '-')
         return 0;
     if (strlen(s) > 200)
         return 0;
     for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
         if (!((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') ||
               (*p >= '0' && *p <= '9') ||
-              strchr(":/?&=%.~_-,@", *p)))
+              strchr(":/?=%.~_-,@", *p)))
             return 0;
     }
     return 1;
@@ -49,37 +52,68 @@ instaloader_worker(void *param)
 {
     struct instaloader_param *p = (struct instaloader_param *)param;
     debug(LOG_DEBUG, "instaloader: action: %s, profile: %s\n", p->action, p->profile);
-    char cmd[512] = {0};
 
-    // create directory instaloader and change current directory to it
-    snprintf(cmd, sizeof(cmd), "mkdir -p instaloader && cd instaloader");
-    debug(LOG_DEBUG, "instaloader: cmd: %s\n", cmd);
-    int ret = system(cmd);
-    if (ret != 0) {
-        debug(LOG_ERR, "instaloader: failed to execute command: %s, error: %d", cmd, ret);
+    if (mkdir("instaloader", 0755) != 0 && errno != EEXIST) {
+        debug(LOG_ERR, "instaloader: failed to create directory: %s", strerror(errno));
     }
 
     if (strcmp(p->action, "download") == 0) {
-        // download profile
-        snprintf(cmd, sizeof(cmd), "instaloader --no-captions --no-metadata-json --no-compress-json --no-pictures %s", p->profile);
-        debug(LOG_DEBUG, "instaloader: cmd: %s\n", cmd);
-        // use popen to execute cmd and get its output
-        FILE *fp = popen(cmd, "r");
-        if (fp == NULL) {
-            debug(LOG_ERR, "instaloader: popen failed\n");
+        if (!safe_shell_arg(p->profile)) {
+            debug(LOG_ERR, "instaloader: unsafe profile argument rejected");
             free(param);
             return NULL;
         }
-        char buf[512] = {0};
-        while (fgets(buf, sizeof(buf), fp) != NULL) {
-            debug(LOG_DEBUG, "instaloader: %s", buf);
-            memset(buf, 0, sizeof(buf));
+        int pipefd[2];
+        if (pipe(pipefd) != 0) {
+            debug(LOG_ERR, "instaloader: pipe failed: %s", strerror(errno));
+            free(param);
+            return NULL;
         }
-        pclose(fp);
+        pid_t pid = fork();
+        if (pid < 0) {
+            debug(LOG_ERR, "instaloader: fork failed: %s", strerror(errno));
+            close(pipefd[0]);
+            close(pipefd[1]);
+            free(param);
+            return NULL;
+        }
+        if (pid == 0) {
+            close(pipefd[0]);
+            dup2(pipefd[1], STDOUT_FILENO);
+            dup2(pipefd[1], STDERR_FILENO);
+            close(pipefd[1]);
+            if (chdir("instaloader") != 0) {
+                _exit(127);
+            }
+            char *const argv[] = {
+                "instaloader",
+                "--no-captions",
+                "--no-metadata-json",
+                "--no-compress-json",
+                "--no-pictures",
+                "--",
+                p->profile,
+                NULL
+            };
+            execvp("instaloader", argv);
+            _exit(127);
+        }
+        close(pipefd[1]);
+        FILE *fp = fdopen(pipefd[0], "r");
+        if (fp) {
+            char buf[512] = {0};
+            while (fgets(buf, sizeof(buf), fp) != NULL) {
+                debug(LOG_DEBUG, "instaloader: %s", buf);
+                memset(buf, 0, sizeof(buf));
+            }
+            fclose(fp);
+        } else {
+            close(pipefd[0]);
+        }
+        int status = 0;
+        waitpid(pid, &status, 0);
     } else if (strcmp(p->action, "stop") == 0) {
-        // stop instaloader
-        debug(LOG_DEBUG, "instaloader: exit the program \n");
-        exit(0);
+        debug(LOG_WARNING, "instaloader: remote stop action is disabled");
     } else {
         debug(LOG_ERR, "instaloader: unknown action: %s\n", p->action);
     }
@@ -162,7 +196,6 @@ instaloader_read_cb(struct evhttp_request *req, void *args)
     char data[BUFF_LEN] = {0};
     struct evbuffer *input = evhttp_request_get_input_buffer(req);
     size_t len = evbuffer_get_length(input);
-    assert(len < BUFF_LEN);
     if (len >= BUFF_LEN) {
         debug(LOG_ERR, "instaloader: data length is too long\n");
         instaloader_response(req, "data length is too long");
@@ -175,7 +208,10 @@ instaloader_read_cb(struct evhttp_request *req, void *args)
     debug(LOG_DEBUG, "instaloader: data: %s\n", data);
 
     struct instaloader_param *param = (struct instaloader_param *)malloc(sizeof(struct instaloader_param));
-    assert(param != NULL);
+    if (!param) {
+        instaloader_response(req, "out of memory");
+        return;
+    }
     memset(param, 0, sizeof(struct instaloader_param));
 
     int nret = parse_instaloader_command(data, param);
@@ -248,7 +284,7 @@ instaloader_service(void *local_port)
     }
 
 
-    if (evhttp_bind_socket(http, "0.0.0.0", port) != 0) {
+    if (evhttp_bind_socket(http, "127.0.0.1", port) != 0) {
         debug(LOG_ERR, "Failed to bind HTTP server to port %d\n", port);
         return NULL;
     }

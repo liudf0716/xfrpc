@@ -103,8 +103,7 @@ int https2http_init_service(struct proxy_service *ps)
 			      ps->proxy_name, ps->plugin_crt_path, ps->plugin_key_path, err_buf);
 			ERR_clear_error();
 			SSL_CTX_free(ctx);
-			ctx = SSL_CTX_new(TLS_server_method());
-			if (!ctx) return -1;
+			return -1;
 		}
 	}
 
@@ -305,19 +304,24 @@ void https2http_ssl_read_cb(struct bufferevent *bev, void *ctx)
 			evbuffer_copyout(src, raw, len);
 			raw[len] = '\0';
 
-			size_t rewritten_len = 0;
-			char *rewritten = rewrite_http_host(raw, len, new_host, &rewritten_len);
-			free(raw);
-
-			if (rewritten) {
-				evbuffer_drain(src, len);
-				bufferevent_write(client->local_proxy_bev, rewritten, rewritten_len);
-				free(rewritten);
+			if (memchr(raw, '\0', len) != NULL) {
+				free(raw);
 				client->header_rewritten = 1;
-				debug(LOG_DEBUG, "https2http: HTTP Host rewritten to [%s]", new_host);
-				return;
+			} else {
+				size_t rewritten_len = 0;
+				char *rewritten = rewrite_http_host(raw, len, new_host, &rewritten_len);
+				free(raw);
+
+				if (rewritten) {
+					evbuffer_drain(src, len);
+					bufferevent_write(client->local_proxy_bev, rewritten, rewritten_len);
+					free(rewritten);
+					client->header_rewritten = 1;
+					debug(LOG_DEBUG, "https2http: HTTP Host rewritten to [%s]", new_host);
+					return;
+				}
+				client->header_rewritten = 1;
 			}
-			client->header_rewritten = 1;
 		}
 	}
 
@@ -436,7 +440,12 @@ void https2http_ssl_event_cb(struct bufferevent *bev, short what, void *ctx)
 				} else {
 					debug(LOG_INFO, "Stream %u: https2http EOF, shutting down local write (fd=%d)",
 					      client->stream_id, local_fd);
-					shutdown(local_fd, SHUT_WR);
+					if (client->ps && client->ps->plugin &&
+					    strcmp(client->ps->plugin, "https2https") == 0) {
+						bufferevent_flush(client->local_proxy_bev, EV_WRITE, BEV_FINISHED);
+					} else {
+						shutdown(local_fd, SHUT_WR);
+					}
 					client->pending_shutdown_wr = 0;
 				}
 			}

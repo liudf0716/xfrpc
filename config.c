@@ -399,11 +399,17 @@ static int parse_local_addr(const char *addr, char **out_ip, int *out_port)
 	return 0;
 }
 
+static void process_plugin_conf(struct proxy_service *ps);
+
 int validate_proxy(struct proxy_service *ps)
 {
 	// Validate basic requirements
 	if (!ps || !ps->proxy_name || !ps->proxy_type) {
 		return 0;
+	}
+
+	if (strcmp(ps->proxy_type, "tcp") == 0) {
+		process_plugin_conf(ps);
 	}
 
 	// Common validation for services needing local endpoints
@@ -837,15 +843,9 @@ static int proxy_service_handler(void *user, const char *sect, const char *nm, c
 		return 0;
 	}
 
-	// Special handling for socks5 and plugin configurations
-	if (ps->proxy_type) {
-		if (strcmp(ps->proxy_type, "socks5") == 0) {
-			if (ps->remote_port == 0) ps->remote_port = DEFAULT_SOCKS5_PORT;
-			if (!ps->group) SET_STRING_VALUE(group);
-		}
-		else if (strcmp(ps->proxy_type, "tcp") == 0) {
-			process_plugin_conf(ps);
-		}
+	// Special handling for socks5 default port
+	if (ps->proxy_type && strcmp(ps->proxy_type, "socks5") == 0) {
+		if (ps->remote_port == 0) ps->remote_port = DEFAULT_SOCKS5_PORT;
 	}
 
 	return 1;

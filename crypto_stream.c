@@ -322,7 +322,8 @@ int xfrpc_snappy_frame_decode(struct evbuffer *decomp_buf, struct evbuffer *dst)
 		uint8_t type = hdr[0];
 		uint32_t chunk_len = (uint32_t)hdr[1] | ((uint32_t)hdr[2] << 8) | ((uint32_t)hdr[3] << 16);
 
-		if (chunk_len > 65536 + 4 || ((type == 0x00 || type == 0x01) && chunk_len < 4)) {
+		uint32_t max_chunk_len = (type == 0x00) ? 76496 : (65536 + 4);
+		if (chunk_len > max_chunk_len || ((type == 0x00 || type == 0x01) && chunk_len < 4)) {
 			debug(LOG_ERR, "Invalid snappy frame header: type=0x%02x len=%u", type, chunk_len);
 			evbuffer_drain(decomp_buf, cur_len);
 			return -1;
@@ -339,10 +340,14 @@ int xfrpc_snappy_frame_decode(struct evbuffer *decomp_buf, struct evbuffer *dst)
 			const uint8_t *cdata = chunk + 8;
 			size_t clen = chunk_len - 4;
 			size_t uncomp_len = 0;
-			if (!snappy_uncompressed_length((const char *)cdata, clen, &uncomp_len) || uncomp_len == 0) {
-				debug(LOG_ERR, "Snappy frame invalid uncompressed length");
+			if (!snappy_uncompressed_length((const char *)cdata, clen, &uncomp_len) || uncomp_len > 65536) {
+				debug(LOG_ERR, "Snappy frame invalid uncompressed length: %zu", uncomp_len);
 				free(chunk);
 				return -1;
+			}
+			if (uncomp_len == 0) {
+				free(chunk);
+				continue;
 			}
 			uint8_t *uncomp = malloc(uncomp_len);
 			if (!uncomp) {
@@ -360,7 +365,7 @@ int xfrpc_snappy_frame_decode(struct evbuffer *decomp_buf, struct evbuffer *dst)
 		} else if (type == 0x01) {
 			if (chunk_len > 4)
 				evbuffer_add(dst, chunk + 8, chunk_len - 4);
-		} else if (type == 0xff || (type >= 0x80 && type <= 0xfd)) {
+		} else if (type == 0xff || (type >= 0x80 && type <= 0xfe)) {
 			/* Stream identifier or skippable chunk */
 		} else {
 			debug(LOG_ERR, "Unsupported unskippable snappy chunk type 0x%02x", type);

@@ -271,8 +271,9 @@ static void udp_clean_timer_cb(evutil_socket_t fd, short what, void *ctx)
     }
 }
 
-static void send_udp_packet_to_server(struct proxy_client *client, const char *json_buf, size_t json_len)
+static int send_udp_packet_to_server(struct proxy_client *client, const char *json_buf, size_t json_len)
 {
+    int rc = 0;
     struct common_conf *c_conf = get_common_config();
     if (client->use_encryption || client->use_compression) {
         struct evbuffer *raw = evbuffer_new();
@@ -316,7 +317,7 @@ static void send_udp_packet_to_server(struct proxy_client *client, const char *j
                         if (written < 0) {
                             debug(LOG_INFO, "Stream %u: tmux_stream_write error %d",
                                   client->stream.id, written);
-                            del_proxy_client_by_stream_id(client->stream.id);
+                            rc = -1;
                             break;
                         }
                         if (written == 0) {
@@ -340,6 +341,7 @@ static void send_udp_packet_to_server(struct proxy_client *client, const char *j
         send_msg_frp_server(client->ctl_bev, TypeUDPPacket, json_buf, json_len,
                             &client->stream);
     }
+    return rc;
 }
 
 static void udp_session_c2s_cb(struct bufferevent *bev, void *ctx)
@@ -391,10 +393,12 @@ static void udp_session_c2s_cb(struct bufferevent *bev, void *ctx)
         }
     }
 
+    int send_rc = 0;
+    uint32_t stream_id = client->stream.id;
     char *json_buf = NULL;
     if (new_udp_packet_marshal(udp_pkt, &json_buf) >= 0 && json_buf) {
         size_t json_len = strlen(json_buf);
-        send_udp_packet_to_server(client, json_buf, json_len);
+        send_rc = send_udp_packet_to_server(client, json_buf, json_len);
         free(json_buf);
     }
 
@@ -402,6 +406,10 @@ static void udp_session_c2s_cb(struct bufferevent *bev, void *ctx)
     free(raddr);
     free(udp_pkt);
     evbuffer_free(base64_output);
+
+    if (send_rc < 0) {
+        del_proxy_client_by_stream_id(stream_id);
+    }
 }
 
 static void udp_session_event_cb(struct bufferevent *bev, short what, void *ctx)

@@ -1516,6 +1516,32 @@ static void test_quic_client_transport_tls_and_streams(void)
 	quic_transport_reset();
 	mq_free(&srv);
 
+	/* 3b) Even when tls_trusted_ca_file is NULL (system CA store only), untrusted self-signed cert rejected */
+	qport = alloc_udp_port(&srv_fd, &ssa);
+	memset(&srv, 0, sizeof(srv));
+	srv.base = base;
+	srv.udp_fd = srv_fd;
+	srv.fin_seen_sid = -1;
+	srv.ssl_ctx = SSL_CTX_new(TLS_server_method());
+	SSL_CTX_set_min_proto_version(srv.ssl_ctx, TLS1_3_VERSION);
+	SSL_CTX_set_alpn_select_cb(srv.ssl_ctx, mq_alpn_select, NULL);
+	assert(SSL_CTX_use_certificate_chain_file(srv.ssl_ctx, w_crt) == 1);
+	assert(SSL_CTX_use_PrivateKey_file(srv.ssl_ctx, w_key, SSL_FILETYPE_PEM) == 1);
+	srv.udp_ev = event_new(base, srv_fd, EV_READ | EV_PERSIST, mq_udp_cb, &srv);
+	event_add(srv.udp_ev, NULL);
+
+	free(cc->tls_trusted_ca_file);
+	cc->tls_trusted_ca_file = NULL;
+	memset(&res, 0, sizeof(res));
+	res.base = base;
+	assert(quic_connect_to_server(base, "127.0.0.1", qport, qc_test_hs_cb, &res) == 0);
+	event_base_loopexit(base, &tv);
+	event_base_dispatch(base);
+	assert(res.called == 1 && res.bev == NULL);
+	quic_transport_reset();
+	cc->tls_trusted_ca_file = strdup(CERTS_DIR "/ca.crt");
+	mq_free(&srv);
+
 	char rmcmd[256];
 	snprintf(rmcmd, sizeof(rmcmd), "rm -rf %s", wrong_dir);
 	(void)system(rmcmd);

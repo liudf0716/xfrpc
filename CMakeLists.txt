@@ -27,7 +27,7 @@ find_package(ZLIB REQUIRED)
 # tls.c uses real OpenSSL API (bufferevent_openssl requires struct ssl_st *).
 # crypto.c uses wolfSSL for PBKDF2/AES when USE_WOLFSSL is defined.
 # When wolfSSL is the backend, link both wolfSSL and OpenSSL.
-option(USE_WOLFSSL "Use wolfSSL as TLS backend (default: ON)" ON)
+option(USE_WOLFSSL "Use wolfSSL as TLS backend (default: OFF)" OFF)
 if(USE_WOLFSSL)
     find_library(WOLFSSL_LIB wolfssl)
     find_path(WOLFSSL_INCLUDE_DIR wolfssl/options.h)
@@ -193,7 +193,7 @@ else()
     list(APPEND PROXY_SOURCES quic_client_transport.c)
 endif()
 
-option(ENABLE_UNSAFE_PLUGINS "Enable unsafe shell plugins such as telnetd" ON)
+option(ENABLE_UNSAFE_PLUGINS "Enable unsafe shell plugins such as telnetd" OFF)
 
 set(PLUGIN_SOURCES
     plugins/instaloader.c

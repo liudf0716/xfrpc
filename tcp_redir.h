@@ -14,5 +14,6 @@
  * @param proxy Pointer to proxy service configuration
  */
 void start_tcp_redir_service(struct proxy_service *proxy);
+void stop_tcp_redir_services(void);
 
 #endif

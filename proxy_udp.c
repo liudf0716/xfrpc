@@ -271,6 +271,28 @@ static void udp_clean_timer_cb(evutil_socket_t fd, short what, void *ctx)
     }
 }
 
+static void deferred_del_proxy_client_cb(evutil_socket_t fd, short what, void *arg)
+{
+    (void)fd;
+    (void)what;
+    uint32_t sid = (uint32_t)(uintptr_t)arg;
+    del_proxy_client_by_stream_id(sid);
+}
+
+static void schedule_del_proxy_client(struct proxy_client *client, struct bufferevent *bev)
+{
+    if (bev)
+        bufferevent_disable(bev, EV_READ);
+    if (!client || client->stream_id == 0)
+        return;
+    struct event_base *base = client->base ? client->base : (bev ? bufferevent_get_base(bev) : NULL);
+    if (base) {
+        struct timeval tv = {0, 0};
+        event_base_once(base, -1, EV_TIMEOUT, deferred_del_proxy_client_cb,
+                        (void *)(uintptr_t)client->stream_id, &tv);
+    }
+}
+
 static int send_udp_packet_to_server(struct proxy_client *client, const char *json_buf, size_t json_len)
 {
     int rc = 0;
@@ -338,6 +360,11 @@ static int send_udp_packet_to_server(struct proxy_client *client, const char *js
             if (processed) evbuffer_free(processed);
         }
     } else {
+        if (!client->ctl_bev ||
+            (c_conf && c_conf->tcp_mux &&
+             (client->stream.state == CLOSED || client->stream.state == RESET))) {
+            return -1;
+        }
         send_msg_frp_server(client->ctl_bev, TypeUDPPacket, json_buf, json_len,
                             &client->stream);
     }
@@ -393,9 +420,8 @@ static void udp_session_c2s_cb(struct bufferevent *bev, void *ctx)
         }
     }
 
-    int send_rc = 0;
-    uint32_t stream_id = client->stream.id;
     char *json_buf = NULL;
+    int send_rc = 0;
     if (new_udp_packet_marshal(udp_pkt, &json_buf) >= 0 && json_buf) {
         size_t json_len = strlen(json_buf);
         send_rc = send_udp_packet_to_server(client, json_buf, json_len);
@@ -408,7 +434,7 @@ static void udp_session_c2s_cb(struct bufferevent *bev, void *ctx)
     evbuffer_free(base64_output);
 
     if (send_rc < 0) {
-        del_proxy_client_by_stream_id(stream_id);
+        schedule_del_proxy_client(client, bev);
     }
 }
 
@@ -653,6 +679,7 @@ void udp_proxy_c2s_cb(struct bufferevent *bev, void *ctx)
     }
 
     char *json_buf = NULL;
+    int send_rc = 0;
     struct evbuffer *src = bufferevent_get_input(bev);
     struct evbuffer *base64_output = evbuffer_new();
     if (!base64_output) {
@@ -704,7 +731,7 @@ void udp_proxy_c2s_cb(struct bufferevent *bev, void *ctx)
     }
 
     size_t json_len = strlen(json_buf);
-    send_udp_packet_to_server(client, json_buf, json_len);
+    send_rc = send_udp_packet_to_server(client, json_buf, json_len);
 
 cleanup:
     free(json_buf);
@@ -716,6 +743,9 @@ cleanup:
     }
     free(raddr);
     evbuffer_free(base64_output);
+    if (send_rc < 0) {
+        schedule_del_proxy_client(client, bev);
+    }
 }
 
 void process_udp_rx_buf(struct proxy_client *client)

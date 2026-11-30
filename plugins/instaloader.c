@@ -8,7 +8,6 @@
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
-#include <assert.h>
 #include <errno.h>
 #include <pthread.h>
 #include <unistd.h>
@@ -16,6 +15,7 @@
 #include <sys/wait.h>
 
 #include <event2/http.h>
+#include <event2/buffer.h>
 
 #include "../common.h"
 #include "../debug.h"
@@ -29,8 +29,7 @@ struct instaloader_param {
 
 // define instaloader worker function
 
-/* Shell metacharacter allowlist: the profile string is interpolated into a
- * shell command line, so anything outside this set is rejected. */
+/* Allowlist for instaloader target argument; rejects leading '-' and shell metacharacters. */
 static int
 safe_shell_arg(const char *s)
 {
@@ -54,7 +53,7 @@ instaloader_worker(void *param)
     debug(LOG_DEBUG, "instaloader: action: %s, profile: %s\n", p->action, p->profile);
 
     if (mkdir("instaloader", 0755) != 0 && errno != EEXIST) {
-        debug(LOG_ERR, "instaloader: failed to create directory: %s", strerror(errno));
+        debug(LOG_ERR, "instaloader: mkdir failed: %s", strerror(errno));
     }
 
     if (strcmp(p->action, "download") == 0) {
@@ -81,10 +80,10 @@ instaloader_worker(void *param)
             close(pipefd[0]);
             dup2(pipefd[1], STDOUT_FILENO);
             dup2(pipefd[1], STDERR_FILENO);
-            close(pipefd[1]);
-            if (chdir("instaloader") != 0) {
+            if (pipefd[1] > STDERR_FILENO)
+                close(pipefd[1]);
+            if (chdir("instaloader") != 0)
                 _exit(127);
-            }
             char *const argv[] = {
                 "instaloader",
                 "--no-captions",
@@ -113,7 +112,7 @@ instaloader_worker(void *param)
         int status = 0;
         waitpid(pid, &status, 0);
     } else if (strcmp(p->action, "stop") == 0) {
-        debug(LOG_WARNING, "instaloader: remote stop action is disabled");
+        debug(LOG_WARNING, "instaloader: stop action ignored");
     } else {
         debug(LOG_ERR, "instaloader: unknown action: %s\n", p->action);
     }
@@ -182,9 +181,14 @@ static void
 instaloader_response(struct evhttp_request *req, char *result)
 {
     struct evbuffer *resp = evbuffer_new();
+    if (!resp) {
+        evhttp_send_error(req, HTTP_INTERNAL, "Internal Error");
+        return;
+    }
     evbuffer_add_printf(resp, "{\"status\": \"%s\"}", result);
     evhttp_add_header(evhttp_request_get_output_headers(req), "Content-Type", "application/json");
     evhttp_send_reply(req, HTTP_OK, "OK", resp);
+    evbuffer_free(resp);
 }
 
 // define instaloader read callback function
@@ -192,6 +196,7 @@ static void
 instaloader_read_cb(struct evhttp_request *req, void *args)
 {
 #define BUFF_LEN 4096
+    (void)args;
     // read data from bufferevent
     char data[BUFF_LEN] = {0};
     struct evbuffer *input = evhttp_request_get_input_buffer(req);
@@ -201,18 +206,16 @@ instaloader_read_cb(struct evhttp_request *req, void *args)
         instaloader_response(req, "data length is too long");
         return;
     }
-    debug(LOG_DEBUG, "instaloader: data: %s\n", data);
 
     // parse http post and get its json data
     evbuffer_copyout(input, data, len);
     debug(LOG_DEBUG, "instaloader: data: %s\n", data);
 
-    struct instaloader_param *param = (struct instaloader_param *)malloc(sizeof(struct instaloader_param));
+    struct instaloader_param *param = (struct instaloader_param *)calloc(1, sizeof(struct instaloader_param));
     if (!param) {
         instaloader_response(req, "out of memory");
         return;
     }
-    memset(param, 0, sizeof(struct instaloader_param));
 
     int nret = parse_instaloader_command(data, param);
     if (nret != 0) {
@@ -231,7 +234,12 @@ instaloader_read_cb(struct evhttp_request *req, void *args)
     // set thread attribute to detach
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
     // create a thread
-    pthread_create(&thread, &attr, instaloader_worker, param);
+    if (pthread_create(&thread, &attr, instaloader_worker, param) != 0) {
+        pthread_attr_destroy(&attr);
+        free(param);
+        instaloader_response(req, "failed to create worker");
+        return;
+    }
     // destroy thread attribute
     pthread_attr_destroy(&attr);
 
@@ -280,16 +288,19 @@ instaloader_service(void *local_port)
     struct evhttp *http = evhttp_new(base);
     if (!http) {
         debug(LOG_ERR, "Failed to create HTTP server\n");
+        event_base_free(base);
         return NULL;
     }
 
 
     if (evhttp_bind_socket(http, "127.0.0.1", port) != 0) {
-        debug(LOG_ERR, "Failed to bind HTTP server to port %d\n", port);
+        debug(LOG_ERR, "Failed to bind HTTP server to 127.0.0.1:%d\n", port);
+        evhttp_free(http);
+        event_base_free(base);
         return NULL;
     }
 
-    debug(LOG_DEBUG, "instaloader: start instaloader service on port %d\n", port);
+    debug(LOG_DEBUG, "instaloader: start instaloader service on 127.0.0.1:%d\n", port);
 
     // Set up a callback function for handling HTTP requests
     evhttp_set_cb(http, "/", http_post_cb, NULL);
@@ -308,7 +319,8 @@ int
 start_instaloader_service(uint16_t local_port)
 {
     uint16_t *p = (uint16_t *)malloc(sizeof(uint16_t));
-    assert(p != NULL);
+    if (!p)
+        return -1;
     *p = local_port;
     // create a thread
     pthread_t thread;
@@ -319,7 +331,11 @@ start_instaloader_service(uint16_t local_port)
     // set thread attribute to detach
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
     // create a thread
-    pthread_create(&thread, &attr, instaloader_service, (void *)p);
+    if (pthread_create(&thread, &attr, instaloader_service, (void *)p) != 0) {
+        pthread_attr_destroy(&attr);
+        free(p);
+        return -1;
+    }
     // destroy thread attribute
     pthread_attr_destroy(&attr);
 

@@ -39,6 +39,7 @@
 #include <unistd.h>
 #include <errno.h>
 #include <netinet/in.h>
+#include <arpa/inet.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <signal.h>
@@ -66,11 +67,11 @@ struct tsession
 	struct tsession *next;
 	int sockfd, ptyfd;
 	int shell_pid;
+	int wait_more_iac;
 	/* two circular buffers */
 	char *buf1, *buf2;
 	int rdidx1, wridx1, size1;
 	int rdidx2, wridx2, size2;
-	int wait_iac;
 };
 
 /*
@@ -117,25 +118,21 @@ static struct tsession *sessions;
 static char *
 remove_iacs(struct tsession *ts, int *pnum_totty)
 {
-	if (ts->wridx1 > 0 && ts->wridx1 + ts->size1 > BUFSIZE)
-	{
-		int part1 = BUFSIZE - ts->wridx1;
-		int part2 = ts->size1 - part1;
-		char tmp[BUFSIZE];
-		if (part2 > 0 && part2 <= BUFSIZE)
-		{
-			memcpy(tmp, ts->buf1, part2);
-			memmove(ts->buf1, ts->buf1 + ts->wridx1, part1);
-			memcpy(ts->buf1 + part1, tmp, part2);
-			ts->wridx1 = 0;
-			ts->rdidx1 = ts->size1 % BUFSIZE;
-		}
+	if (ts->size1 > 0 && ts->wridx1 + ts->size1 > BUFSIZE) {
+		unsigned char linear[BUFSIZE];
+		int first = BUFSIZE - ts->wridx1;
+		int second = ts->size1 - first;
+		memcpy(linear, ts->buf1 + ts->wridx1, (size_t)first);
+		memcpy(linear + first, ts->buf1, (size_t)second);
+		memcpy(ts->buf1, linear, (size_t)ts->size1);
+		ts->wridx1 = 0;
+		ts->rdidx1 = (ts->size1 == BUFSIZE) ? 0 : ts->size1;
 	}
 
 	unsigned char *ptr0 = (unsigned char *)(ts->buf1 + ts->wridx1);
 	unsigned char *ptr = ptr0;
 	unsigned char *totty = ptr;
-	unsigned char *end = ptr + MIN(BUFSIZE - ts->wridx1, ts->size1);
+	unsigned char *end = ptr + ts->size1;
 	int processed;
 	int num_totty;
 
@@ -193,6 +190,9 @@ remove_iacs(struct tsession *ts, int *pnum_totty)
 	   Adjust buf1 accordingly. */
 	ts->wridx1 += processed - num_totty;
 	ts->size1 -= processed - num_totty;
+	if (ts->wridx1 >= BUFSIZE)
+		ts->wridx1 -= BUFSIZE;
+	ts->wait_more_iac = (ptr < end && num_totty == 0) ? 1 : 0;
 	*pnum_totty = num_totty;
 	/* move the chars meant for the terminal towards the end of the
 	buffer. */
@@ -276,7 +276,13 @@ make_new_session(int sockfd)
 	struct termios termbuf;
 	int pty, pid;
 	char tty_name[32];
-	struct tsession *ts = malloc(sizeof(struct tsession) + BUFSIZE * 2);
+	struct tsession *ts = calloc(1, sizeof(struct tsession) + BUFSIZE * 2);
+	if (!ts)
+		return NULL;
+
+	int fl = fcntl(sockfd, F_GETFL, 0);
+	if (fl >= 0)
+		fcntl(sockfd, F_SETFL, fl | O_NONBLOCK);
 
 	ts->buf1 = (char *)(&ts[1]);
 	ts->buf2 = ts->buf1 + BUFSIZE;
@@ -401,6 +407,11 @@ free_session(struct tsession *ts)
 	free(ts);
 }
 
+struct telnetd_start_arg {
+	char local_ip[64];
+	uint16_t port;
+};
+
 // create a function for a thread, so we can use it in the main function
 static void *
 simple_telnetd_thread(void *arg)
@@ -410,10 +421,15 @@ simple_telnetd_thread(void *arg)
 	fd_set rdfdset, wrfdset;
 	int selret;
 	int on = 1;
-	uint16_t portnbr = arg ? *(uint16_t *)arg : 2323;
+	struct telnetd_start_arg *targ = (struct telnetd_start_arg *)arg;
+	uint16_t portnbr = targ ? targ->port : 2323;
+	char bind_ip[64] = "127.0.0.1";
+	if (targ && targ->local_ip[0]) {
+		snprintf(bind_ip, sizeof(bind_ip), "%s", targ->local_ip);
+	}
 	int maxlen, w, r;
 	free(arg);
-	debug(LOG_INFO, "Starting telnetd on port %d\n", portnbr);
+	debug(LOG_INFO, "Starting telnetd on %s:%d\n", bind_ip, portnbr);
 
 	if (access(loginpath, X_OK) < 0)
 	{
@@ -433,11 +449,14 @@ simple_telnetd_thread(void *arg)
 	}
 	(void)setsockopt(master_fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
 
-	/* Set it to listen to specified port.  */
+	/* Set it to listen to specified address and port.  */
 	memset((void *)&sa, 0, sizeof(sa));
 	sa.sin_family = AF_INET;
-	sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
 	sa.sin_port = htons(portnbr);
+	if (inet_pton(AF_INET, bind_ip, &sa.sin_addr) != 1) {
+		debug(LOG_ERR, "Invalid telnetd bind_ip '%s', falling back to 127.0.0.1", bind_ip);
+		sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	}
 
 	if (bind(master_fd, (struct sockaddr *)&sa, sizeof(sa)) < 0)
 	{
@@ -475,7 +494,7 @@ simple_telnetd_thread(void *arg)
 			/* buf1 is used from socket to pty
 			 * buf2 is used from pty to socket
 			 */
-			if (ts->size1 > 0 && !ts->wait_iac)
+			if (ts->size1 > 0 && !ts->wait_more_iac)
 			{
 				FD_SET(ts->ptyfd, &wrfdset); /* can write to pty */
 			}
@@ -496,6 +515,11 @@ simple_telnetd_thread(void *arg)
 
 		selret = select(maxfd + 1, &rdfdset, &wrfdset, 0, 0);
 
+		if (selret < 0) {
+			if (errno == EINTR)
+				continue;
+			break;
+		}
 		if (!selret)
 			break;
 		/* First check for and accept new sessions.  */
@@ -512,8 +536,6 @@ simple_telnetd_thread(void *arg)
 			}
 			else
 			{
-				int fl = fcntl(fd, F_GETFL, 0);
-				if (fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
 				/* Create a new session and link it into
 					our active list.  */
 				struct tsession *new_ts = make_new_session(fd);
@@ -537,31 +559,28 @@ simple_telnetd_thread(void *arg)
 		{									  /* For all sessions...  */
 			struct tsession *next = ts->next; /* in case we free ts. */
 
-			if (ts->size1 && FD_ISSET(ts->ptyfd, &wrfdset))
+			if (ts->size1 && !ts->wait_more_iac && FD_ISSET(ts->ptyfd, &wrfdset))
 			{
 				int num_totty;
 				char *ptr;
 				/* Write to pty from buffer 1.  */
 
 				ptr = remove_iacs(ts, &num_totty);
-				if (num_totty == 0)
-				{
-					if (ts->size1 > 0)
-						ts->wait_iac = 1;
-				}
-				else
-				{
+				if (num_totty > 0) {
 					w = write(ts->ptyfd, ptr, num_totty);
 					if (w < 0)
 					{
-						free_session(ts);
-						ts = next;
-						continue;
+						if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) {
+							free_session(ts);
+							ts = next;
+							continue;
+						}
+					} else {
+						ts->wridx1 += w;
+						ts->size1 -= w;
+						if (ts->wridx1 >= BUFSIZE)
+							ts->wridx1 -= BUFSIZE;
 					}
-					ts->wridx1 += w;
-					ts->size1 -= w;
-					if (ts->wridx1 == BUFSIZE)
-						ts->wridx1 = 0;
 				}
 			}
 
@@ -572,14 +591,17 @@ simple_telnetd_thread(void *arg)
 				w = write(ts->sockfd, ts->buf2 + ts->wridx2, maxlen);
 				if (w < 0)
 				{
-					free_session(ts);
-					ts = next;
-					continue;
+					if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) {
+						free_session(ts);
+						ts = next;
+						continue;
+					}
+				} else {
+					ts->wridx2 += w;
+					ts->size2 -= w;
+					if (ts->wridx2 == BUFSIZE)
+						ts->wridx2 = 0;
 				}
-				ts->wridx2 += w;
-				ts->size2 -= w;
-				if (ts->wridx2 == BUFSIZE)
-					ts->wridx2 = 0;
 			}
 
 			if (ts->size1 < BUFSIZE && FD_ISSET(ts->sockfd, &rdfdset))
@@ -588,23 +610,24 @@ simple_telnetd_thread(void *arg)
 				maxlen = MIN(BUFSIZE - ts->rdidx1,
 							 BUFSIZE - ts->size1);
 				r = read(ts->sockfd, ts->buf1 + ts->rdidx1, maxlen);
-				if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR))
-				{
-					ts = next;
-					continue;
-				}
-				if (r <= 0)
-				{
+				if (r == 0) {
 					free_session(ts);
 					ts = next;
 					continue;
 				}
-				ts->wait_iac = 0;
-				if (!*(ts->buf1 + ts->rdidx1 + r - 1))
-				{
+				if (r < 0) {
+					if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
+						ts = next;
+						continue;
+					}
+					free_session(ts);
+					ts = next;
+					continue;
+				}
+				ts->wait_more_iac = 0;
+				if (!*(ts->buf1 + ts->rdidx1 + r - 1)) {
 					r--;
-					if (!r)
-					{
+					if (!r) {
 						ts = next;
 						continue;
 					}
@@ -621,22 +644,25 @@ simple_telnetd_thread(void *arg)
 				maxlen = MIN(BUFSIZE - ts->rdidx2,
 							 BUFSIZE - ts->size2);
 				r = read(ts->ptyfd, ts->buf2 + ts->rdidx2, maxlen);
-				if (!r || (r < 0 && errno != EINTR))
+				if (!r || (r < 0 && errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK))
 				{
 					free_session(ts);
 					ts = next;
 					continue;
 				}
-				ts->rdidx2 += r;
-				ts->size2 += r;
-				if (ts->rdidx2 == BUFSIZE)
-					ts->rdidx2 = 0;
+				if (r > 0) {
+					ts->rdidx2 += r;
+					ts->size2 += r;
+					if (ts->rdidx2 == BUFSIZE)
+						ts->rdidx2 = 0;
+				}
 			}
 
 			if (ts->size1 == 0)
 			{
 				ts->rdidx1 = 0;
 				ts->wridx1 = 0;
+				ts->wait_more_iac = 0;
 			}
 			if (ts->size2 == 0)
 			{
@@ -647,15 +673,30 @@ simple_telnetd_thread(void *arg)
 		}
 	} while (1);
 
+	close(master_fd);
+	return 0;
+}
+
+int
+simple_telnetd_start_addr(const char *local_ip, uint16_t port)
+{
+	pthread_t thread;
+	struct telnetd_start_arg *arg = calloc(1, sizeof(*arg));
+	if (!arg)
+		return -1;
+	snprintf(arg->local_ip, sizeof(arg->local_ip), "%s",
+	         (local_ip && local_ip[0]) ? local_ip : "127.0.0.1");
+	arg->port = port;
+	if (pthread_create(&thread, NULL, simple_telnetd_thread, arg) != 0) {
+		free(arg);
+		return -1;
+	}
+	pthread_detach(thread);
 	return 0;
 }
 
 int 
 simple_telnetd_start(uint16_t port)
 {
-	pthread_t thread;
-	uint16_t *port_ptr = malloc(sizeof(uint16_t));
-	*port_ptr = port;
-	pthread_create(&thread, NULL, simple_telnetd_thread, port_ptr);
-	return 0;
+	return simple_telnetd_start_addr("127.0.0.1", port);
 }

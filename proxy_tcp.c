@@ -678,7 +678,7 @@ void tcp_proxy_c2s_cb(struct bufferevent *bev, void *ctx)
 				if (client->enc_pending) {
 					evbuffer_add_buffer(client->enc_pending, processed);
 				} else {
-					debug(LOG_ERR, "Stream %u: failed to stash encrypted data, dropping %d bytes",
+					debug(LOG_ERR, "Stream %u: failed to stash encrypted data, dropping %zu bytes",
 					      client->stream.id, evbuffer_get_length(processed));
 				}
 				evbuffer_free(processed);

@@ -6,6 +6,8 @@
 
 #include <pthread.h>
 #include <arpa/inet.h>
+#include <netdb.h>
+#include <unistd.h>
 
 #include "common.h"
 #include "debug.h"
@@ -13,14 +15,34 @@
 #include "utils.h"
 #include "tcp_redir.h"
 
+struct tcp_redir_cfg {
+    char *server_addr;
+    char  local_ip[64];
+    int   remote_port;
+    int   local_port;
+    int   stop_read_fd;
+};
+
 /**
  * @brief Structure for TCP redirection service
  */
 struct tcp_redir_service {
-    struct event_base *base;        /**< libevent base for event handling */
-    struct proxy_service *ps;       /**< proxy service configuration */ 
-    struct sockaddr_in server_addr; /**< server address information */
+    struct event_base      *base;        /**< libevent base for event handling */
+    struct evconnlistener  *listener;    /**< TCP listener */
+    struct tcp_redir_cfg    cfg;         /**< deep-copied config independent of SIGHUP */
+    struct sockaddr_in      server_addr; /**< server address information */
 };
+
+#define MAX_TCP_REDIR_WORKERS 64
+
+struct tcp_redir_worker_entry {
+    pthread_t tid;
+    int       stop_write_fd;
+    int       active;
+};
+
+static pthread_mutex_t g_redir_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct tcp_redir_worker_entry g_redir_workers[MAX_TCP_REDIR_WORKERS];
 
 struct tcp_redir_conn {
     struct bufferevent *bev_in;
@@ -154,44 +176,58 @@ static void accept_cb(struct evconnlistener *listener, evutil_socket_t fd,
     bufferevent_enable(conn->bev_out, EV_READ|EV_WRITE);
 
     debug(LOG_INFO, "Connected to remote server %s:%d",
-          get_common_config()->server_addr, trs->ps->remote_port);
+          trs->cfg.server_addr, trs->cfg.remote_port);
 }
 
 static int setup_server_address(struct tcp_redir_service *trs, const char *server_addr) {
+    if (!server_addr || !*server_addr)
+        return -1;
     if (is_valid_ip_address(server_addr)) {
-        trs->server_addr.sin_addr.s_addr = inet_addr(server_addr);
-    } else {
-        struct addrinfo hints, *res = NULL;
-        memset(&hints, 0, sizeof(hints));
-        hints.ai_family = AF_INET;
-        hints.ai_socktype = SOCK_STREAM;
-        if (getaddrinfo(server_addr, NULL, &hints, &res) != 0 || !res) {
-            debug(LOG_ERR, "Invalid host or unsupported address type (only IPv4 supported)");
-            if (res) freeaddrinfo(res);
-            return -1;
-        }
-        trs->server_addr.sin_addr = ((struct sockaddr_in *)res->ai_addr)->sin_addr;
-        freeaddrinfo(res);
+        if (inet_pton(AF_INET, server_addr, &trs->server_addr.sin_addr) == 1)
+            return 0;
     }
+    struct addrinfo hints = {0}, *res = NULL;
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    int rc = getaddrinfo(server_addr, NULL, &hints, &res);
+    if (rc != 0 || !res) {
+        debug(LOG_ERR, "Failed to resolve %s: %s", server_addr, gai_strerror(rc));
+        return -1;
+    }
+    struct sockaddr_in *sin = (struct sockaddr_in *)res->ai_addr;
+    trs->server_addr.sin_addr = sin->sin_addr;
+    freeaddrinfo(res);
     return 0;
 }
 
 static int initialize_listener(struct event_base *base, struct tcp_redir_service *trs) {
     struct sockaddr_in sin = {
         .sin_family = AF_INET,
-        .sin_port = htons(trs->ps->local_port),
-        .sin_addr.s_addr = htonl(INADDR_ANY)
+        .sin_port = htons(trs->cfg.local_port),
     };
+    if (inet_pton(AF_INET, trs->cfg.local_ip, &sin.sin_addr) != 1) {
+        debug(LOG_WARNING, "Invalid tcp_redir local_ip '%s', falling back to 127.0.0.1",
+              trs->cfg.local_ip);
+        sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    }
 
-    struct evconnlistener *listener = evconnlistener_new_bind(base, accept_cb, trs,
+    trs->listener = evconnlistener_new_bind(base, accept_cb, trs,
         LEV_OPT_CLOSE_ON_FREE | LEV_OPT_REUSEABLE, -1, 
         (struct sockaddr *)&sin, sizeof(sin));
 
-    if (!listener) {
+    if (!trs->listener) {
         debug(LOG_ERR, "Failed to create listener");
         return -1;
     }
     return 0;
+}
+
+static void tcp_redir_stop_cb(evutil_socket_t fd, short what, void *arg)
+{
+    (void)fd; (void)what;
+    struct event_base *base = (struct event_base *)arg;
+    if (base)
+        event_base_loopbreak(base);
 }
 
 /**
@@ -199,84 +235,176 @@ static int initialize_listener(struct event_base *base, struct tcp_redir_service
  * 
  * This function serves as the entry point for a worker thread that handles
  * TCP redirection operations. It processes the redirected TCP connections
- * according to the configuration specified in the argument.
+ * according to the deep-copied configuration specified in the argument.
  *
- * @param arg Pointer to thread-specific arguments
+ * @param arg Pointer to thread-specific tcp_redir_cfg
  * @return void* Returns NULL on completion
  */
 static void *tcp_redir_worker(void *arg) {
-    struct proxy_service *ps = (struct proxy_service *)arg;
-    struct common_conf *c_conf = get_common_config();
+    struct tcp_redir_cfg *cfg = (struct tcp_redir_cfg *)arg;
     struct event_base *base;
     struct tcp_redir_service trs = {0};
 
-    if (!ps || !c_conf) {
+    if (!cfg || !cfg->server_addr) {
         debug(LOG_ERR, "Invalid arguments");
+        if (cfg) {
+            if (cfg->stop_read_fd >= 0) close(cfg->stop_read_fd);
+            free(cfg->server_addr);
+            free(cfg);
+        }
         return NULL;
     }
 
+    trs.cfg = *cfg;
+    free(cfg);
+
     if (!(base = event_base_new())) {
         debug(LOG_ERR, "Failed to create event base");
+        close(trs.cfg.stop_read_fd);
+        free(trs.cfg.server_addr);
         return NULL;
     }
 
     // Initialize tcp_redir_service structure
     trs.base = base;
-    trs.ps = ps;
     trs.server_addr.sin_family = AF_INET;
-    trs.server_addr.sin_port = htons(ps->remote_port);
+    trs.server_addr.sin_port = htons(trs.cfg.remote_port);
 
-    if (setup_server_address(&trs, c_conf->server_addr) < 0) {
+    if (setup_server_address(&trs, trs.cfg.server_addr) < 0) {
+        close(trs.cfg.stop_read_fd);
+        free(trs.cfg.server_addr);
         event_base_free(base);
         return NULL;
     }
 
     if (initialize_listener(base, &trs) < 0) {
+        close(trs.cfg.stop_read_fd);
+        free(trs.cfg.server_addr);
         event_base_free(base);
         return NULL;
     }
 
+    evutil_make_socket_nonblocking(trs.cfg.stop_read_fd);
+    struct event *stop_ev = event_new(base, trs.cfg.stop_read_fd, EV_READ | EV_PERSIST,
+                                      tcp_redir_stop_cb, base);
+    if (stop_ev)
+        event_add(stop_ev, NULL);
+
     event_base_dispatch(base);
+
+    if (stop_ev) {
+        event_del(stop_ev);
+        event_free(stop_ev);
+    }
+    if (trs.listener) {
+        evconnlistener_free(trs.listener);
+        trs.listener = NULL;
+    }
+    close(trs.cfg.stop_read_fd);
+    free(trs.cfg.server_addr);
     event_base_free(base);
 
     return NULL;
 }
 
+void stop_tcp_redir_services(void)
+{
+    pthread_mutex_lock(&g_redir_lock);
+    for (int i = 0; i < MAX_TCP_REDIR_WORKERS; i++) {
+        if (g_redir_workers[i].active) {
+            pthread_t tid = g_redir_workers[i].tid;
+            int wfd = g_redir_workers[i].stop_write_fd;
+            g_redir_workers[i].stop_write_fd = -1;
+            g_redir_workers[i].active = 0;
+            if (wfd >= 0) {
+                char b = 1;
+                if (write(wfd, &b, 1) < 0) {
+                    /* closing wfd below will also wake stop_read_fd */
+                }
+                close(wfd);
+            }
+            pthread_mutex_unlock(&g_redir_lock);
+            pthread_join(tid, NULL);
+            pthread_mutex_lock(&g_redir_lock);
+        }
+    }
+    pthread_mutex_unlock(&g_redir_lock);
+}
+
 /**
  * @brief Starts the TCP redirection service for a given proxy service.
  * 
- * This function initiates the TCP redirection service, setting up the necessary
- * network configurations and handlers for the specified proxy service.
- * 
+ * Deep-copies required config fields before spawning the worker thread so
+ * subsequent SIGHUP config reloads cannot cause UAF in the worker.
+ *
  * @param ps Pointer to the proxy service structure containing service configuration
- *           and connection details.
- * 
- * @return void
- * 
- * @note The proxy service structure must be properly initialized before calling
- *       this function.
  */
 void start_tcp_redir_service(struct proxy_service *ps)
 {
-    pthread_t tid;
-    int ret;
-
-    if (!ps) {
+    struct common_conf *c_conf = get_common_config();
+    if (!ps || !c_conf || !c_conf->server_addr) {
         debug(LOG_ERR, "Invalid proxy service parameter");
         return;
     }
 
-    ret = pthread_create(&tid, NULL, tcp_redir_worker, ps);
-    if (ret != 0) {
-        debug(LOG_ERR, "Failed to create tcp_redir worker thread: %s", strerror(ret));
+    int slot = -1;
+    pthread_mutex_lock(&g_redir_lock);
+    for (int i = 0; i < MAX_TCP_REDIR_WORKERS; i++) {
+        if (!g_redir_workers[i].active) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0) {
+        pthread_mutex_unlock(&g_redir_lock);
+        debug(LOG_ERR, "Maximum tcp_redir workers reached");
         return;
     }
 
-    ret = pthread_detach(tid);
-    if (ret != 0) {
-        debug(LOG_ERR, "Failed to detach tcp_redir worker thread: %s", strerror(ret));
+    int stop_pipe[2] = {-1, -1};
+    if (pipe(stop_pipe) != 0) {
+        pthread_mutex_unlock(&g_redir_lock);
+        debug(LOG_ERR, "Failed to create stop pipe for tcp_redir: %s", strerror(errno));
         return;
     }
+
+    struct tcp_redir_cfg *cfg = calloc(1, sizeof(*cfg));
+    if (!cfg) {
+        close(stop_pipe[0]);
+        close(stop_pipe[1]);
+        pthread_mutex_unlock(&g_redir_lock);
+        return;
+    }
+    cfg->server_addr = strdup(c_conf->server_addr);
+    if (!cfg->server_addr) {
+        free(cfg);
+        close(stop_pipe[0]);
+        close(stop_pipe[1]);
+        pthread_mutex_unlock(&g_redir_lock);
+        return;
+    }
+    snprintf(cfg->local_ip, sizeof(cfg->local_ip), "%s",
+             (ps->local_ip && ps->local_ip[0]) ? ps->local_ip : "127.0.0.1");
+    cfg->remote_port = ps->remote_port;
+    cfg->local_port = ps->local_port;
+    cfg->stop_read_fd = stop_pipe[0];
+
+    pthread_t tid;
+    int ret = pthread_create(&tid, NULL, tcp_redir_worker, cfg);
+    if (ret != 0) {
+        debug(LOG_ERR, "Failed to create tcp_redir worker thread: %s", strerror(ret));
+        free(cfg->server_addr);
+        free(cfg);
+        close(stop_pipe[0]);
+        close(stop_pipe[1]);
+        pthread_mutex_unlock(&g_redir_lock);
+        return;
+    }
+
+    g_redir_workers[slot].tid = tid;
+    g_redir_workers[slot].stop_write_fd = stop_pipe[1];
+    g_redir_workers[slot].active = 1;
+    pthread_mutex_unlock(&g_redir_lock);
 
     debug(LOG_INFO, "TCP redirection service started successfully");
 }

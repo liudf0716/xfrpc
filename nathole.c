@@ -501,7 +501,7 @@ int classify_nat_feature(const char **addrs, int addr_count,
 
 	for (int i = 0; i < addr_count; i++) {
 		char ip[64], port_str[16];
-		char *colon = strrchr(addrs[i], ':');
+		const char *colon = strrchr(addrs[i], ':');
 		if (!colon) return -1;
 
 		size_t ip_len = colon - addrs[i];

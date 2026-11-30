@@ -410,6 +410,8 @@ int validate_proxy(struct proxy_service *ps)
 
 	if (strcmp(ps->proxy_type, "tcp") == 0) {
 		process_plugin_conf(ps);
+	} else if (strcmp(ps->proxy_type, "socks5") == 0 && ps->remote_port == 0) {
+		ps->remote_port = DEFAULT_SOCKS5_PORT;
 	}
 
 	// Common validation for services needing local endpoints
@@ -841,11 +843,6 @@ static int proxy_service_handler(void *user, const char *sect, const char *nm, c
 	else {
 		debug(LOG_ERR, "Unknown option %s in section %s", nm, sect);
 		return 0;
-	}
-
-	// Special handling for socks5 default port
-	if (ps->proxy_type && strcmp(ps->proxy_type, "socks5") == 0) {
-		if (ps->remote_port == 0) ps->remote_port = DEFAULT_SOCKS5_PORT;
 	}
 
 	return 1;

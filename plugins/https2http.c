@@ -49,9 +49,17 @@ static int generate_self_signed_cert(SSL_CTX *ctx)
 	X509_gmtime_adj(X509_get_notAfter(x509), 315360000L); /* 10 years */
 	X509_set_pubkey(x509, pkey);
 
-	X509_NAME *name = X509_get_subject_name(x509);
-	X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC, (const unsigned char *)"xfrpc-https2http", -1, -1, 0);
-	X509_set_issuer_name(x509, name);
+	X509_NAME *name = X509_NAME_new();
+	if (!name ||
+	    X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC, (const unsigned char *)"xfrpc-https2http", -1, -1, 0) != 1 ||
+	    X509_set_subject_name(x509, name) != 1 ||
+	    X509_set_issuer_name(x509, name) != 1) {
+		if (name) X509_NAME_free(name);
+		X509_free(x509);
+		EVP_PKEY_free(pkey);
+		return -1;
+	}
+	X509_NAME_free(name);
 
 	if (X509_sign(x509, pkey, EVP_sha256()) <= 0) {
 		X509_free(x509);
@@ -89,7 +97,13 @@ int https2http_init_service(struct proxy_service *ps)
 #endif
 
 	int loaded = 0;
-	if (ps->plugin_crt_path && ps->plugin_key_path) {
+	if (ps->plugin_crt_path || ps->plugin_key_path) {
+		if (!ps->plugin_crt_path || !ps->plugin_key_path) {
+			debug(LOG_ERR, "https2http: [%s] Both crtPath and keyPath must be specified",
+			      ps->proxy_name);
+			SSL_CTX_free(ctx);
+			return -1;
+		}
 		if (SSL_CTX_use_certificate_file(ctx, ps->plugin_crt_path, SSL_FILETYPE_PEM) > 0 &&
 		    SSL_CTX_use_PrivateKey_file(ctx, ps->plugin_key_path, SSL_FILETYPE_PEM) > 0 &&
 		    SSL_CTX_check_private_key(ctx) == 1) {
@@ -183,17 +197,22 @@ void https2http_drain_bridge(struct proxy_client *client)
 
 	/* 5. Flush decrypted plaintext to local backend */
 	if (client->local_proxy_bev) {
-		int local_fd = bufferevent_getfd(client->local_proxy_bev);
-		struct evbuffer *out = bufferevent_get_output(client->local_proxy_bev);
-		if (local_fd >= 0 && out) {
-			while (evbuffer_get_length(out) > 0) {
-				int n = evbuffer_write(out, local_fd);
-				if (n <= 0) {
-					if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-						struct pollfd pfd = { .fd = local_fd, .events = POLLOUT };
-						if (poll(&pfd, 1, 50) > 0) continue;
+		SSL *local_ssl = bufferevent_openssl_get_ssl(client->local_proxy_bev);
+		if (local_ssl) {
+			bufferevent_flush(client->local_proxy_bev, EV_WRITE, BEV_FLUSH);
+		} else {
+			int local_fd = bufferevent_getfd(client->local_proxy_bev);
+			struct evbuffer *out = bufferevent_get_output(client->local_proxy_bev);
+			if (local_fd >= 0 && out) {
+				while (evbuffer_get_length(out) > 0) {
+					int n = evbuffer_write(out, local_fd);
+					if (n <= 0) {
+						if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+							struct pollfd pfd = { .fd = local_fd, .events = POLLOUT };
+							if (poll(&pfd, 1, 50) > 0) continue;
+						}
+						break;
 					}
-					break;
 				}
 			}
 		}
@@ -227,11 +246,24 @@ void https2http_client_cleanup(struct proxy_client *client)
 
 static char *rewrite_http_host(const char *req, size_t req_len, const char *new_host, size_t *out_len)
 {
-	const char *hdr_end = strstr(req, "\r\n\r\n");
-	if (!hdr_end) {
+	if (!req || !new_host || !*new_host || !out_len)
 		return NULL;
+	const char *hdr_end = NULL;
+	for (size_t i = 0; i + 4 <= req_len; i++) {
+		if (req[i] == '\0')
+			return NULL;
+		if (req[i] == '\r' && req[i + 1] == '\n' &&
+		    req[i + 2] == '\r' && req[i + 3] == '\n') {
+			hdr_end = req + i;
+			break;
+		}
 	}
-	size_t hdr_len = (hdr_end - req) + 4;
+	if (!hdr_end)
+		return NULL;
+
+	size_t hdr_len = (size_t)(hdr_end - req) + 4;
+	if (memchr(req, '\0', hdr_len) != NULL)
+		return NULL;
 
 	size_t max_buf_len = req_len + strlen(new_host) + 128;
 	char *buf = malloc(max_buf_len);
@@ -240,6 +272,7 @@ static char *rewrite_http_host(const char *req, size_t req_len, const char *new_
 	char *out = buf;
 	const char *p = req;
 	int host_replaced = 0;
+	int has_upgrade = 0;
 
 	while (p < hdr_end) {
 		const char *line_end = strstr(p, "\r\n");
@@ -251,20 +284,33 @@ static char *rewrite_http_host(const char *req, size_t req_len, const char *new_
 				host_replaced = 1;
 			}
 			/* Skip duplicate Host headers to avoid header smuggling & heap growth */
+		} else if (strncasecmp(p, "Connection:", 11) == 0) {
+			/* Strip client Connection header; normalized below */
 		} else {
-			size_t line_len = (line_end - p) + 2;
+			if (strncasecmp(p, "Upgrade:", 8) == 0) {
+				const char *uv = p + 8;
+				while (uv < line_end && (*uv == ' ' || *uv == '\t'))
+					uv++;
+				if (uv < line_end)
+					has_upgrade = 1;
+			}
+			size_t line_len = (size_t)(line_end - p) + 2;
 			memcpy(out, p, line_len);
 			out += line_len;
 		}
 		p = line_end + 2;
 	}
 
-	if (!host_replaced && new_host && *new_host) {
+	if (!host_replaced) {
 		out += sprintf(out, "Host: %s\r\n", new_host);
 	}
-
-	memcpy(out, "\r\n", 2);
-	out += 2;
+	if (has_upgrade) {
+		memcpy(out, "Connection: Upgrade\r\n\r\n", 23);
+		out += 23;
+	} else {
+		memcpy(out, "Connection: close\r\n\r\n", 21);
+		out += 21;
+	}
 
 	size_t body_len = req_len - hdr_len;
 	if (body_len > 0) {
@@ -272,7 +318,7 @@ static char *rewrite_http_host(const char *req, size_t req_len, const char *new_
 		out += body_len;
 	}
 
-	*out_len = out - buf;
+	*out_len = (size_t)(out - buf);
 	return buf;
 }
 
@@ -297,31 +343,35 @@ void https2http_ssl_read_cb(struct bufferevent *bev, void *ctx)
 			if (len < 65536) {
 				return;
 			}
+			static const char bad[] = "HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+			bufferevent_write(bev, bad, sizeof(bad) - 1);
+			evbuffer_drain(src, len);
 			client->header_rewritten = 1;
+			return;
 		} else {
 			char *raw = malloc(len + 1);
 			if (!raw) return;
 			evbuffer_copyout(src, raw, len);
 			raw[len] = '\0';
 
-			if (memchr(raw, '\0', len) != NULL) {
-				free(raw);
-				client->header_rewritten = 1;
-			} else {
-				size_t rewritten_len = 0;
-				char *rewritten = rewrite_http_host(raw, len, new_host, &rewritten_len);
-				free(raw);
+			size_t rewritten_len = 0;
+			char *rewritten = rewrite_http_host(raw, len, new_host, &rewritten_len);
+			free(raw);
 
-				if (rewritten) {
-					evbuffer_drain(src, len);
-					bufferevent_write(client->local_proxy_bev, rewritten, rewritten_len);
-					free(rewritten);
-					client->header_rewritten = 1;
-					debug(LOG_DEBUG, "https2http: HTTP Host rewritten to [%s]", new_host);
-					return;
-				}
+			if (rewritten) {
+				evbuffer_drain(src, len);
+				bufferevent_write(client->local_proxy_bev, rewritten, rewritten_len);
+				free(rewritten);
 				client->header_rewritten = 1;
+				debug(LOG_DEBUG, "https2http: HTTP Host rewritten to [%s]", new_host);
+				return;
 			}
+			/* Malformed header (e.g. embedded NUL) - reject instead of forwarding unrewritten */
+			static const char bad[] = "HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+			bufferevent_write(bev, bad, sizeof(bad) - 1);
+			evbuffer_drain(src, len);
+			client->header_rewritten = 1;
+			return;
 		}
 	}
 
@@ -418,9 +468,25 @@ void https2http_ssl_event_cb(struct bufferevent *bev, short what, void *ctx)
 			}
 		}
 		if (client->local_proxy_bev) {
+			SSL *local_ssl = bufferevent_openssl_get_ssl(client->local_proxy_bev);
 			int local_fd = bufferevent_getfd(client->local_proxy_bev);
-			if (local_fd >= 0) {
-				struct evbuffer *out = bufferevent_get_output(client->local_proxy_bev);
+			struct evbuffer *out = bufferevent_get_output(client->local_proxy_bev);
+			if (local_ssl) {
+				bufferevent_flush(client->local_proxy_bev, EV_WRITE, BEV_FLUSH);
+				if (out && evbuffer_get_length(out) > 0) {
+					debug(LOG_INFO, "Stream %u: https2https EOF, %zu bytes pending in local TLS out buffer, deferring close",
+					      client->stream_id, evbuffer_get_length(out));
+					client->pending_shutdown_wr = 1;
+				} else {
+					if (SSL_is_init_finished(local_ssl)) {
+						SSL_shutdown(local_ssl);
+					}
+					if (local_fd >= 0) {
+						shutdown(local_fd, SHUT_WR);
+					}
+					client->pending_shutdown_wr = 0;
+				}
+			} else if (local_fd >= 0) {
 				if (out) {
 					while (evbuffer_get_length(out) > 0) {
 						int n = evbuffer_write(out, local_fd);
@@ -440,12 +506,7 @@ void https2http_ssl_event_cb(struct bufferevent *bev, short what, void *ctx)
 				} else {
 					debug(LOG_INFO, "Stream %u: https2http EOF, shutting down local write (fd=%d)",
 					      client->stream_id, local_fd);
-					if (client->ps && client->ps->plugin &&
-					    strcmp(client->ps->plugin, "https2https") == 0) {
-						bufferevent_flush(client->local_proxy_bev, EV_WRITE, BEV_FINISHED);
-					} else {
-						shutdown(local_fd, SHUT_WR);
-					}
+					shutdown(local_fd, SHUT_WR);
 					client->pending_shutdown_wr = 0;
 				}
 			}

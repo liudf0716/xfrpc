@@ -68,10 +68,12 @@ static void xfrp_worker_flush_local(struct bufferevent *local_bev) {
 	int local_fd = bufferevent_getfd(local_bev);
 	if (local_fd < 0 || !out)
 		return;
+	evbuffer_unfreeze(out, 1);
 	while (evbuffer_get_length(out) > 0) {
 		if (evbuffer_write(out, local_fd) <= 0)
 			break;
 	}
+	evbuffer_freeze(out, 1);
 }
 
 /**
@@ -257,10 +259,12 @@ static void handle_proxy_disconnect(struct proxy_client *client,
 			struct evbuffer *dst = bufferevent_get_output(client->ctl_bev);
 			int ctl_fd = bufferevent_getfd(client->ctl_bev);
 			if (ctl_fd >= 0 && dst) {
+				evbuffer_unfreeze(dst, 1);
 				while (evbuffer_get_length(dst) > 0) {
 					int n = evbuffer_write(dst, ctl_fd);
 					if (n <= 0) break;
 				}
+				evbuffer_freeze(dst, 1);
 			}
 			bufferevent_free(client->ctl_bev);
 			client->ctl_bev = NULL;

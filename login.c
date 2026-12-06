@@ -66,7 +66,7 @@ void init_login()
 {
 	// Initialize login structure
 	if (!c_login) {
-		c_login = calloc(sizeof(struct login), 1);
+		c_login = calloc(1, sizeof(struct login));
 		if (!c_login) {
 			debug(LOG_ERR, "Failed to allocate memory for login structure");
 			exit(1);

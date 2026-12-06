@@ -2,6 +2,7 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+#undef NDEBUG
 #include <assert.h>
 #include <arpa/inet.h>
 #include <errno.h>

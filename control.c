@@ -1771,6 +1771,11 @@ void handle_frps_msg(uint8_t *buf, int len, void *ctx)
 	}
 }
 
+void control_set_logged_in_for_test(int logged_in)
+{
+	is_login = logged_in;
+}
+
 static struct tmux_stream abandon_stream;
 
 /**

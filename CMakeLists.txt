@@ -253,15 +253,22 @@ endif()
 add_definitions(
     -D_GNU_SOURCE
     -Wall
+    -Wextra
+    -Wno-unused-parameter
+    -Wno-implicit-fallthrough
     -Werror
+    -Werror=format
+    -Werror=format-security
+    -Werror=implicit-function-declaration
 )
 
 # Build target
 add_executable(xfrpc ${src_xfrpc})
 
-# Suppress stringop-truncation warnings from strncpy in legacy code
-target_compile_options(xfrpc PRIVATE -Wno-stringop-truncation)
-set_source_files_properties(vendor/snappy/snappy.c PROPERTIES COMPILE_OPTIONS "-Wno-unused-but-set-variable")
+# Suppress stringop-truncation / benign sign-compare in vendored C libraries
+target_compile_options(xfrpc PRIVATE -Wno-stringop-truncation -Wno-sign-compare -Wno-missing-field-initializers)
+set_source_files_properties(vendor/snappy/snappy.c PROPERTIES COMPILE_OPTIONS "-Wno-unused-but-set-variable;-Wno-sign-compare")
+set_source_files_properties(vendor/tomlc17/tomlc17.c mongoose.c PROPERTIES COMPILE_OPTIONS "-Wno-sign-compare;-Wno-missing-field-initializers;-Wno-implicit-fallthrough")
 
 # Link libraries
 target_link_libraries(xfrpc PRIVATE
@@ -277,17 +284,23 @@ option(BUILD_TESTING "Build unit tests" OFF)
 if(BUILD_TESTING)
     enable_testing()
     add_executable(test_telnetd_unit test/test_telnetd_unit.c debug.c)
-    target_compile_options(test_telnetd_unit PRIVATE -Wno-stringop-truncation)
+    target_compile_options(test_telnetd_unit PRIVATE -Wno-stringop-truncation -Wno-sign-compare -Wno-missing-field-initializers)
     target_link_libraries(test_telnetd_unit PRIVATE ${SYSTEM_LIBS} ${EXTRA_LIBS})
     add_test(NAME telnetd_unit COMMAND test_telnetd_unit)
+
+    add_test(
+        NAME verify_sample_configs
+        COMMAND sh -c "for cfg in xfrpc_full.toml xfrpc.toml xfrpc_min.toml xfrpc.ini xfrpc_min.ini; do $<TARGET_FILE:xfrpc> verify -c ${CMAKE_SOURCE_DIR}/$cfg || exit 1; done"
+    )
 
     if(HAS_QUIC AND NGTCP2_CRYPTO_BACKEND STREQUAL "openssl")
         set(TEST_XFRPC_SOURCES ${src_xfrpc})
         list(REMOVE_ITEM TEST_XFRPC_SOURCES main.c)
         add_executable(test_core_unit test/test_core_unit.c ${TEST_XFRPC_SOURCES})
-        target_compile_options(test_core_unit PRIVATE -Wno-stringop-truncation)
+        target_compile_options(test_core_unit PRIVATE -Wno-stringop-truncation -Wno-sign-compare -Wno-missing-field-initializers)
         target_compile_definitions(test_core_unit PRIVATE
-            XFRPC_CERTS_DIR="${CMAKE_SOURCE_DIR}/test/e2e/certs")
+            XFRPC_CERTS_DIR="${CMAKE_SOURCE_DIR}/test/e2e/certs"
+            XFRPC_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
         target_link_libraries(test_core_unit PRIVATE
             ${EXTERNAL_LIBS}
             ${SYSTEM_LIBS}

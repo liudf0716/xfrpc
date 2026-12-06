@@ -442,8 +442,37 @@ static int validate_https2http_proxy(struct proxy_service *ps)
 	return 1;
 }
 
+static int is_supported_plugin_name(const char *plugin)
+{
+	static const char *const supported_plugins[] = {
+		"http_proxy",
+		"socks5",
+		"static_file",
+		"unix_domain_socket",
+		"https2http",
+		"https2https",
+		"http2https",
+		"tls2raw",
+		"httpd",
+		"instaloader_redir",
+#ifdef XFRPC_ENABLE_UNSAFE_PLUGINS
+		"telnetd",
+		"instaloader",
+		"instaloader_client",
+		"youtubedl",
+#endif
+		NULL
+	};
+	return str_in_list(plugin, supported_plugins);
+}
+
 static int validate_proxy_plugin(struct proxy_service *ps)
 {
+	if (ps->plugin && !is_supported_plugin_name(ps->plugin)) {
+		debug(LOG_ERR, "Proxy [%s] error: Unsupported or disabled plugin [%s]",
+		      ps->proxy_name, ps->plugin);
+		return 0;
+	}
 	if (ps->plugin && strcmp(ps->plugin, "unix_domain_socket") == 0 && !ps->plugin_unix_path) {
 		debug(LOG_ERR, "Proxy [%s] error: Plugin unix_domain_socket requires plugin_unix_path", ps->proxy_name);
 		return 0;
@@ -646,10 +675,12 @@ static struct plugin_defaults {
 	int remote_port;
 	const char *local_ip;
 } plugins[] = {
+#ifdef XFRPC_ENABLE_UNSAFE_PLUGINS
 	{"telnetd", XFRPC_PLUGIN_TELNETD_PORT, 0, "127.0.0.1"},
 	{"instaloader", XFRPC_PLUGIN_INSTALOADER_PORT, XFRPC_PLUGIN_INSTALOADER_REMOTE_PORT, "127.0.0.1"},
 	{"instaloader_client", XFRPC_PLUGIN_INSTALOADER_PORT, XFRPC_PLUGIN_INSTALOADER_REMOTE_PORT, "0.0.0.0"},
 	{"youtubedl", XFRPC_PLUGIN_YOUTUBEDL_PORT, XFRPC_PLUGIN_YOUTUBEDL_REMOTE_PORT, "127.0.0.1"},
+#endif
 	{"httpd", XFRPC_PLUGIN_HTTPD_PORT, XFRPC_PLUGIN_HTTPD_REMOTE_PORT, "127.0.0.1"},
 	{"unix_domain_socket", 0, 0, "127.0.0.1"},
 	{"https2http", 80, 0, "127.0.0.1"},
@@ -715,7 +746,8 @@ static void process_plugin_conf(struct proxy_service *ps)
 		}
 	}
 
-	debug(LOG_INFO, "plugin %s is not supported", ps->plugin);
+	if (!is_supported_plugin_name(ps->plugin))
+		debug(LOG_INFO, "plugin %s is not supported", ps->plugin);
 }
 
 static enum xdpi_service_type convert_service_type(const char *value)
@@ -1739,7 +1771,7 @@ static void load_toml_config(const char *confile)
  */
 void load_config(const char *confile) {
 	// Initialize common configuration
-	c_conf = (struct common_conf *)calloc(sizeof(struct common_conf), 1);
+	c_conf = (struct common_conf *)calloc(1, sizeof(struct common_conf));
 	assert(c_conf);
 	init_common_conf(c_conf);
 

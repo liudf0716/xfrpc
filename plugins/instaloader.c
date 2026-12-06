@@ -247,8 +247,8 @@ instaloader_read_cb(struct evhttp_request *req, void *args)
 }
 
 // define instaloader http post callback function
-static void
-http_post_cb(struct evhttp_request *req, void *arg)
+void
+instaloader_http_post_cb(struct evhttp_request *req, void *arg)
 {
     // check http request method
     if (evhttp_request_get_command(req) != EVHTTP_REQ_POST) {
@@ -303,7 +303,7 @@ instaloader_service(void *local_port)
     debug(LOG_DEBUG, "instaloader: start instaloader service on 127.0.0.1:%d\n", port);
 
     // Set up a callback function for handling HTTP requests
-    evhttp_set_cb(http, "/", http_post_cb, NULL);
+    evhttp_set_cb(http, "/", instaloader_http_post_cb, NULL);
 
     // Start the event loop
     event_base_dispatch(base);

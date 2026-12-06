@@ -92,6 +92,7 @@ struct __attribute__((__packed__)) msg_hdr {
 	uint64_t    length;     // Length of the data payload
 	uint8_t     data[];     // Flexible array member for payload
 };
+_Static_assert(sizeof(struct msg_hdr) == 9, "msg_hdr wire layout must be 9 bytes");
 
 // Response structure for start work connection requests
 struct start_work_conn_resp {

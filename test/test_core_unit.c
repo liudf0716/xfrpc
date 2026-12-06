@@ -2,6 +2,7 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+#undef NDEBUG
 #include <assert.h>
 #include <arpa/inet.h>
 #include <errno.h>
@@ -22,9 +23,11 @@
 #include <event2/bufferevent_ssl.h>
 #include <event2/dns.h>
 #include <event2/event.h>
+#include <event2/http.h>
 #include <event2/listener.h>
 
 #include <openssl/err.h>
+#include <openssl/evp.h>
 #include <openssl/pem.h>
 #include <openssl/rand.h>
 #include <openssl/ssl.h>
@@ -41,10 +44,12 @@
 #include "crypto.h"
 #include "crypto_stream.h"
 #include "debug.h"
+#include "mongoose.h"
 #include "msg.h"
 #include "oidc_auth.h"
 #include "plugins/httpd.h"
 #include "plugins/https2http.h"
+#include "plugins/instaloader.h"
 #include "plugins/std_plugins.h"
 #include "proxy.h"
 #include "quic_client_transport.h"
@@ -54,6 +59,7 @@
 #include "tcpmux.h"
 #include "tls.h"
 #include "visitor.h"
+#include "wire_v2.h"
 #include "ws_transport.h"
 #include "xtcp_client.h"
 #include "xtcp_visitor.h"
@@ -313,7 +319,9 @@ static void test_config_plugin_and_socks5(void)
 		"[common]\nserver_addr = 127.0.0.1\nserver_port = 20900\n"
 		"[s5]\ntype = socks5\nremote_port = 0\n"
 		"[web]\ntype = tcp\nplugin = httpd\n"
+#ifdef XFRPC_ENABLE_UNSAFE_PLUGINS
 		"[tel]\ntype = tcp\nplugin = telnetd\n"
+#endif
 		"[h2h]\ntype = tcp\nplugin = https2http\nhost_header_rewrite = api.example.com\n"
 		"plugin_crt_path = %s/server.crt\nplugin_key_path = %s/server.key\n",
 		CERTS_DIR, CERTS_DIR);
@@ -330,8 +338,10 @@ static void test_config_plugin_and_socks5(void)
 	assert(web->local_ip && strcmp(web->local_ip, "127.0.0.1") == 0);
 	assert(web->s_root_dir && strcmp(web->s_root_dir, "/var/www/html") == 0);
 
+#ifdef XFRPC_ENABLE_UNSAFE_PLUGINS
 	struct proxy_service *tel = get_proxy_service("tel");
 	assert(tel != NULL && tel->local_port == XFRPC_PLUGIN_TELNETD_PORT);
+#endif
 
 	struct proxy_service *h2h = get_proxy_service("h2h");
 	assert(h2h != NULL && h2h->local_port == 80);
@@ -350,7 +360,9 @@ static void test_config_plugin_and_socks5(void)
 	fprintf(f,
 		"serverAddr = \"127.0.0.1\"\nserverPort = 20900\n\n"
 		"[[proxies]]\nname = \"s5_toml\"\ntype = \"socks5\"\n\n"
+#ifdef XFRPC_ENABLE_UNSAFE_PLUGINS
 		"[[proxies]]\nname = \"tel_toml\"\ntype = \"tcp\"\nplugin.type = \"telnetd\"\n\n"
+#endif
 		"[[proxies]]\nname = \"h2h_toml\"\ntype = \"tcp\"\n"
 		"plugin.type = \"https2http\"\nhostHeaderRewrite = \"toml.example.com\"\n"
 		"plugin.crtPath = \"%s/server.crt\"\nplugin.keyPath = \"%s/server.key\"\n",
@@ -360,24 +372,39 @@ static void test_config_plugin_and_socks5(void)
 	load_config(toml_path);
 	s5 = get_proxy_service("s5_toml");
 	assert(s5 != NULL && s5->group == NULL && s5->remote_port == DEFAULT_SOCKS5_PORT);
+#ifdef XFRPC_ENABLE_UNSAFE_PLUGINS
 	tel = get_proxy_service("tel_toml");
 	assert(tel != NULL && tel->local_port == XFRPC_PLUGIN_TELNETD_PORT);
 	assert(tel->local_ip && strcmp(tel->local_ip, "127.0.0.1") == 0);
+#endif
 	h2h = get_proxy_service("h2h_toml");
 	assert(h2h != NULL && h2h->local_port == 80);
 	assert(h2h->plugin_host_header_rewrite &&
 	       strcmp(h2h->plugin_host_header_rewrite, "toml.example.com") == 0);
 	https2http_free_service(h2h);
 
-	/* Direct validate_proxy() callers must also get plugin & socks5 defaults */
+	/* Direct validate_proxy() callers must get plugin defaults when enabled,
+	 * and reject unsupported / compiled-out plugins cleanly */
 	struct proxy_service direct_tel = {0};
 	direct_tel.proxy_name = "direct_tel";
 	direct_tel.proxy_type = "tcp";
 	direct_tel.plugin = "telnetd";
+#ifdef XFRPC_ENABLE_UNSAFE_PLUGINS
 	assert(validate_proxy(&direct_tel) == 1);
 	assert(direct_tel.local_ip != NULL && strcmp(direct_tel.local_ip, "127.0.0.1") == 0);
 	assert(direct_tel.local_port == XFRPC_PLUGIN_TELNETD_PORT);
 	free(direct_tel.local_ip);
+#else
+	assert(validate_proxy(&direct_tel) == 0);
+#endif
+
+	struct proxy_service unsupported_h2h = {0};
+	unsupported_h2h.proxy_name = "bad_http2http";
+	unsupported_h2h.proxy_type = "tcp";
+	unsupported_h2h.plugin = "http2http";
+	unsupported_h2h.local_ip = "127.0.0.1";
+	unsupported_h2h.local_port = 8080;
+	assert(validate_proxy(&unsupported_h2h) == 0);
 
 	struct proxy_service direct_s5 = {0};
 	direct_s5.proxy_name = "direct_s5";
@@ -1851,6 +1878,658 @@ static void test_xtcp_nathole_clamp(void)
 	printf("PASS: test_xtcp_nathole_clamp\n");
 }
 
+/* ========================================================================
+ * 14. PBKDF2 "frp" salt KAT + compress-then-encrypt round-trip
+ * ======================================================================== */
+static void test_pbkdf2_frp_kat_and_compress_encrypt(void)
+{
+	const char *token = "secret_token_123";
+	uint8_t derived[16] = {0};
+	uint8_t expected_frp[16] = {0};
+	uint8_t wrong_crypto[16] = {0};
+
+	assert(crypto_derive_key(token, derived) == 0);
+	assert(PKCS5_PBKDF2_HMAC_SHA1(token, (int)strlen(token),
+	                              (const unsigned char *)"frp", 3,
+	                              64, 16, expected_frp) == 1);
+	assert(PKCS5_PBKDF2_HMAC_SHA1(token, (int)strlen(token),
+	                              (const unsigned char *)"crypto", 6,
+	                              64, 16, wrong_crypto) == 1);
+	assert(memcmp(derived, expected_frp, 16) == 0);
+	assert(memcmp(derived, wrong_crypto, 16) != 0);
+
+	/* Compress-then-encrypt on TX, decrypt-then-decompress on RX */
+	const char *plain_msg = "compress-then-encrypt-round-trip-payload-compress-then-encrypt!";
+	size_t plain_len = strlen(plain_msg);
+	int hdr_sent = 0;
+	struct evbuffer *comp_buf = evbuffer_new();
+	assert(xfrpc_snappy_frame_encode((const uint8_t *)plain_msg, plain_len, &hdr_sent, comp_buf) == 0);
+	assert(hdr_sent == 1);
+
+	size_t comp_len = evbuffer_get_length(comp_buf);
+	assert(comp_len > 10);
+	uint8_t *wire = malloc(16 + comp_len);
+	assert(wire != NULL);
+
+	struct crypto_ctx *wctx = crypto_ctx_new_writer(derived);
+	struct crypto_ctx *rctx = crypto_ctx_new_reader(derived);
+	assert(wctx != NULL && rctx != NULL);
+	assert(crypto_get_iv(wctx, wire) == 0);
+	evbuffer_remove(comp_buf, wire + 16, comp_len);
+	assert(crypto_encrypt(wctx, wire + 16, comp_len) == 0);
+
+	/* Decrypt wire[16..] after setting IV from wire[0..15], then Snappy decode */
+	assert(crypto_set_iv(rctx, wire) == 0);
+	assert(crypto_decrypt(rctx, wire + 16, comp_len) == 0);
+
+	struct evbuffer *decomp_in = evbuffer_new();
+	struct evbuffer *decomp_out = evbuffer_new();
+	evbuffer_add(decomp_in, wire + 16, comp_len);
+	assert(xfrpc_snappy_frame_decode(decomp_in, decomp_out) == 0);
+	assert(evbuffer_get_length(decomp_out) == plain_len);
+	char recovered[128] = {0};
+	evbuffer_remove(decomp_out, recovered, plain_len);
+	assert(memcmp(recovered, plain_msg, plain_len) == 0);
+
+	evbuffer_free(comp_buf);
+	evbuffer_free(decomp_in);
+	evbuffer_free(decomp_out);
+	crypto_ctx_free(wctx);
+	crypto_ctx_free(rctx);
+	free(wire);
+	printf("PASS: test_pbkdf2_frp_kat_and_compress_encrypt\n");
+}
+
+/* ========================================================================
+ * 15. tcpmux process_data freeing stream inside handle_fn without UAF
+ * ======================================================================== */
+static void tcpmux_free_stream_cb(uint8_t *buf, int len, void *param)
+{
+	(void)buf;
+	(void)len;
+	struct proxy_client *pc = (struct proxy_client *)param;
+	assert(pc != NULL);
+	uint32_t sid = pc->stream_id;
+	del_stream(sid);
+	del_proxy_client_by_stream_id(sid);
+}
+
+static void test_tcpmux_close_inside_data_cb(void)
+{
+	struct event_base *base = event_base_new();
+	struct bufferevent *pair[2] = {NULL, NULL};
+	assert(bufferevent_pair_new(base, BEV_OPT_CLOSE_ON_FREE, pair) == 0);
+	bufferevent_enable(pair[0], EV_READ | EV_WRITE);
+	bufferevent_enable(pair[1], EV_READ | EV_WRITE);
+
+	struct proxy_client *pc = new_proxy_client();
+	assert(pc != NULL);
+	uint32_t sid = pc->stream_id;
+	pc->stream.state = ESTABLISHED;
+
+	assert(bufferevent_write(pair[1], "hello-fin", 9) == 0);
+	int processed = process_data(pair[0], &pc->stream, 9, FIN, tcpmux_free_stream_cb, pc);
+	assert(processed == 9);
+	assert(get_stream_by_id(sid) == NULL);
+	assert(get_proxy_client(sid) == NULL);
+
+	bufferevent_free(pair[0]);
+	bufferevent_free(pair[1]);
+	event_base_free(base);
+	clear_stream();
+	clear_all_proxy_client();
+	printf("PASS: test_tcpmux_close_inside_data_cb\n");
+}
+
+/* ========================================================================
+ * 16. visitor >65536B / un-NUL control frame bounds & SUDP compressed coalesced frames
+ * ======================================================================== */
+static int bind_ephemeral_tcp_listener(uint16_t *out_port)
+{
+	int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+	assert(fd >= 0);
+	int one = 1;
+	setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+	struct sockaddr_in sin;
+	memset(&sin, 0, sizeof(sin));
+	sin.sin_family = AF_INET;
+	sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	assert(bind(fd, (struct sockaddr *)&sin, sizeof(sin)) == 0);
+	socklen_t slen = sizeof(sin);
+	assert(getsockname(fd, (struct sockaddr *)&sin, &slen) == 0);
+	assert(listen(fd, 8) == 0);
+	*out_port = ntohs(sin.sin_port);
+	return fd;
+}
+
+static void test_visitor_ctrl_bounds_and_sudp_coalesced(void)
+{
+	uint16_t mock_frps_port = 0;
+	int srv_fd = bind_ephemeral_tcp_listener(&mock_frps_port);
+	int vis_tcp_port = g_next_port++;
+	int vis_sudp_port = g_next_port++;
+
+	char toml_path[128];
+	snprintf(toml_path, sizeof(toml_path), "/tmp/xfrpc_vis_test_%d.toml", getpid());
+	FILE *f = fopen(toml_path, "w");
+	assert(f != NULL);
+	fprintf(f,
+		"serverAddr = \"127.0.0.1\"\nserverPort = %u\n"
+		"transport.tcpMux = false\n\n"
+		"[[visitors]]\nname = \"v_stcp\"\ntype = \"stcp\"\n"
+		"serverName = \"srv_ssh\"\nsecretKey = \"vis_sk\"\n"
+		"bindAddr = \"127.0.0.1\"\nbindPort = %d\n\n"
+		"[[visitors]]\nname = \"v_sudp\"\ntype = \"sudp\"\n"
+		"serverName = \"srv_udp\"\nsecretKey = \"vis_sk\"\n"
+		"bindAddr = \"127.0.0.1\"\nbindPort = %d\n"
+		"transport.useCompression = true\n",
+		mock_frps_port, vis_tcp_port, vis_sudp_port);
+	fclose(f);
+
+	load_config(toml_path);
+	unlink(toml_path);
+
+	struct event_base *base = event_base_new();
+	init_visitors(base);
+
+	/* A. Connect to STCP visitor and send oversized (>65536) NewVisitorConnResp */
+	int cli_fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+	struct sockaddr_in vsin = {0};
+	vsin.sin_family = AF_INET;
+	vsin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	vsin.sin_port = htons((uint16_t)vis_tcp_port);
+	(void)connect(cli_fd, (struct sockaddr *)&vsin, sizeof(vsin));
+
+	for (int i = 0; i < 10; i++) {
+		struct timeval tv = {0, 10000};
+		event_base_loopexit(base, &tv);
+		event_base_dispatch(base);
+	}
+	int acc_fd = accept(srv_fd, NULL, NULL);
+	assert(acc_fd >= 0);
+	char drain[512];
+	(void)recv(acc_fd, drain, sizeof(drain), MSG_DONTWAIT);
+
+	uint8_t oversize_hdr[sizeof(struct msg_hdr)];
+	oversize_hdr[0] = TypeNewVisitorConnResp;
+	uint64_t bad_len = htobe64(70000ULL);
+	memcpy(oversize_hdr + 1, &bad_len, 8);
+	assert(send(acc_fd, oversize_hdr, sizeof(oversize_hdr), 0) == sizeof(oversize_hdr));
+	for (int i = 0; i < 5; i++) {
+		struct timeval tv = {0, 10000};
+		event_base_loopexit(base, &tv);
+		event_base_dispatch(base);
+	}
+	close(acc_fd);
+	close(cli_fd);
+
+	/* B. SUDP visitor with useCompression = true receiving 2 coalesced Snappy frames */
+	int ucli = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0);
+	assert(ucli >= 0);
+	struct sockaddr_in usin = {0};
+	usin.sin_family = AF_INET;
+	usin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	assert(bind(ucli, (struct sockaddr *)&usin, sizeof(usin)) == 0);
+
+	struct sockaddr_in vusin = {0};
+	vusin.sin_family = AF_INET;
+	vusin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	vusin.sin_port = htons((uint16_t)vis_sudp_port);
+	assert(sendto(ucli, " trigger", 8, 0, (struct sockaddr *)&vusin, sizeof(vusin)) == 8);
+
+	int sudp_srv = -1;
+	for (int i = 0; i < 15 && sudp_srv < 0; i++) {
+		struct timeval tv = {0, 10000};
+		event_base_loopexit(base, &tv);
+		event_base_dispatch(base);
+		sudp_srv = accept(srv_fd, NULL, NULL);
+	}
+	assert(sudp_srv >= 0);
+	(void)recv(sudp_srv, drain, sizeof(drain), MSG_DONTWAIT);
+
+	struct msg_hdr *resp_msg = NULL;
+	size_t resp_total = 0;
+	assert(prepare_message(TypeNewVisitorConnResp, "{}", 2, &resp_msg, &resp_total) == 0);
+	assert(send(sudp_srv, resp_msg, resp_total, 0) == (ssize_t)resp_total);
+	free(resp_msg);
+
+	for (int i = 0; i < 8; i++) {
+		struct timeval tv = {0, 10000};
+		event_base_loopexit(base, &tv);
+		event_base_dispatch(base);
+	}
+
+	/* Build 2 Snappy-compressed TypeUDPPacket frames ("pkt-alpha" & "pkt-bravo") and send coalesced */
+	const char *payloads[2] = {"pkt-alpha", "pkt-bravo"};
+	struct evbuffer *coalesced = evbuffer_new();
+	int snappy_hdr_sent = 0;
+	for (int k = 0; k < 2; k++) {
+		char b64[64] = {0};
+		mg_base64_encode((const unsigned char *)payloads[k], (int)strlen(payloads[k]), b64, sizeof(b64));
+		char jpkt[128];
+		int jlen = snprintf(jpkt, sizeof(jpkt), "{\"c\":\"%s\"}", b64);
+		struct msg_hdr *umsg = NULL;
+		size_t utot = 0;
+		assert(prepare_message(TypeUDPPacket, jpkt, (size_t)jlen, &umsg, &utot) == 0);
+		assert(xfrpc_snappy_frame_encode((const uint8_t *)umsg, utot, &snappy_hdr_sent, coalesced) == 0);
+		free(umsg);
+	}
+	size_t csz = evbuffer_get_length(coalesced);
+	uint8_t *cbuf = malloc(csz);
+	assert(cbuf != NULL);
+	evbuffer_remove(coalesced, cbuf, csz);
+	assert(send(sudp_srv, cbuf, csz, 0) == (ssize_t)csz);
+	free(cbuf);
+	evbuffer_free(coalesced);
+
+	char got1[32] = {0}, got2[32] = {0};
+	ssize_t n1 = -1, n2 = -1;
+	for (int i = 0; i < 20 && (n1 < 0 || n2 < 0); i++) {
+		struct timeval tv = {0, 10000};
+		event_base_loopexit(base, &tv);
+		event_base_dispatch(base);
+		if (n1 < 0) n1 = recv(ucli, got1, sizeof(got1) - 1, MSG_DONTWAIT);
+		if (n1 > 0 && n2 < 0) n2 = recv(ucli, got2, sizeof(got2) - 1, MSG_DONTWAIT);
+	}
+	assert(n1 == 9 && strcmp(got1, "pkt-alpha") == 0);
+	assert(n2 == 9 && strcmp(got2, "pkt-bravo") == 0);
+
+	close(sudp_srv);
+	close(ucli);
+	close(srv_fd);
+	free_all_visitor_instances();
+	free_all_visitor_confs();
+	event_base_free(base);
+	clear_all_proxy_client();
+	free_all_proxy_services();
+	free_common_config();
+	printf("PASS: test_visitor_ctrl_bounds_and_sudp_coalesced\n");
+}
+
+/* ========================================================================
+ * 17. Encrypted UDP TypeStartWorkConn coalesced tail & EVUTIL_EAI_CANCEL UAF guard
+ * ======================================================================== */
+static void test_encrypted_udp_tail_and_dns_cancel(void)
+{
+	int echo_fd = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0);
+	assert(echo_fd >= 0);
+	struct sockaddr_in lsin = {0};
+	lsin.sin_family = AF_INET;
+	lsin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	assert(bind(echo_fd, (struct sockaddr *)&lsin, sizeof(lsin)) == 0);
+	socklen_t slen = sizeof(lsin);
+	assert(getsockname(echo_fd, (struct sockaddr *)&lsin, &slen) == 0);
+	uint16_t local_udp_port = ntohs(lsin.sin_port);
+
+	char ini[128];
+	snprintf(ini, sizeof(ini), "/tmp/xfrpc_encudp_%d.ini", getpid());
+	FILE *f = fopen(ini, "w");
+	assert(f != NULL);
+	fprintf(f,
+		"[common]\nserver_addr = 127.0.0.1\nserver_port = 20900\n"
+		"token = udp_enc_token\ntcp_mux = false\n"
+		"[u_enc]\ntype = udp\nlocal_ip = 127.0.0.1\nlocal_port = %u\n"
+		"remote_port = 20991\nuse_encryption = true\n"
+		"[u_dns]\ntype = udp\nlocal_ip = nonexistent.example.invalid\n"
+		"local_port = %u\nremote_port = 20992\n",
+		local_udp_port, local_udp_port);
+	fclose(f);
+	load_config(ini);
+	unlink(ini);
+
+	init_main_control();
+	struct control *ctl = get_main_control();
+	assert(ctl != NULL && ctl->connect_base != NULL);
+	control_set_logged_in_for_test(1);
+
+	/* 1. Coalesced TypeStartWorkConn + [IV + encrypted TypeUDPPacket] */
+	struct bufferevent *pair[2] = {NULL, NULL};
+	assert(bufferevent_pair_new(ctl->connect_base, BEV_OPT_CLOSE_ON_FREE, pair) == 0);
+	struct proxy_client *pc = new_proxy_client();
+	assert(pc != NULL);
+	pc->base = ctl->connect_base;
+	pc->ctl_bev = pair[0];
+
+	const char *swc_json = "{\"proxy_name\":\"u_enc\"}";
+	struct msg_hdr *swc_hdr = NULL;
+	size_t swc_len = 0;
+	assert(prepare_message(TypeStartWorkConn, swc_json, strlen(swc_json), &swc_hdr, &swc_len) == 0);
+
+	char b64[64] = {0};
+	mg_base64_encode((const unsigned char *)"enc-tail-ok", 11, b64, sizeof(b64));
+	char ujson[192];
+	int ujlen = snprintf(ujson, sizeof(ujson),
+		"{\"c\":\"%s\",\"l\":{\"addr\":\"127.0.0.1\",\"port\":20991},\"r\":{\"addr\":\"10.0.0.2\",\"port\":54321}}",
+		b64);
+	struct msg_hdr *uhdr = NULL;
+	size_t ulen = 0;
+	assert(prepare_message(TypeUDPPacket, ujson, (size_t)ujlen, &uhdr, &ulen) == 0);
+
+	uint8_t key[16];
+	assert(crypto_derive_key("udp_enc_token", key) == 0);
+	struct crypto_ctx *wctx = crypto_ctx_new_writer(key);
+	assert(wctx != NULL);
+	uint8_t iv[16];
+	assert(crypto_get_iv(wctx, iv) == 0);
+	assert(crypto_encrypt(wctx, (uint8_t *)uhdr, ulen) == 0);
+	crypto_ctx_free(wctx);
+
+	size_t total = swc_len + 16 + ulen;
+	uint8_t *coalesced = malloc(total);
+	assert(coalesced != NULL);
+	memcpy(coalesced, swc_hdr, swc_len);
+	memcpy(coalesced + swc_len, iv, 16);
+	memcpy(coalesced + swc_len + 16, uhdr, ulen);
+	free(swc_hdr);
+	free(uhdr);
+
+	handle_frps_msg(coalesced, (int)total, pc);
+	/* note: handle_control_work frees coalesced when ctx != NULL in v1? Check: no, handle_control_work does NOT free caller's stack/heap buf! */
+	free(coalesced);
+
+	char udp_got[32] = {0};
+	ssize_t un = -1;
+	for (int i = 0; i < 10 && un < 0; i++) {
+		struct timeval tv = {0, 10000};
+		event_base_loopexit(ctl->connect_base, &tv);
+		event_base_dispatch(ctl->connect_base);
+		un = recv(echo_fd, udp_got, sizeof(udp_got) - 1, MSG_DONTWAIT);
+	}
+	assert(un == 11 && strcmp(udp_got, "enc-tail-ok") == 0);
+
+	/* 2. Async DNS cancel (EVUTIL_EAI_CANCEL) immediately after start_xfrp_tunnel */
+	struct bufferevent *dpair[2] = {NULL, NULL};
+	assert(bufferevent_pair_new(ctl->connect_base, BEV_OPT_CLOSE_ON_FREE, dpair) == 0);
+	struct proxy_client *pc_dns = new_proxy_client();
+	assert(pc_dns != NULL);
+	uint32_t dns_sid = pc_dns->stream_id;
+	pc_dns->base = ctl->connect_base;
+	pc_dns->ctl_bev = dpair[0];
+	pc_dns->ps = get_proxy_service("u_dns");
+	start_xfrp_tunnel(pc_dns);
+	del_proxy_client_by_stream_id(dns_sid);
+	for (int i = 0; i < 5; i++) {
+		struct timeval tv = {0, 10000};
+		event_base_loopexit(ctl->connect_base, &tv);
+		event_base_dispatch(ctl->connect_base);
+	}
+	bufferevent_free(dpair[0]);
+	bufferevent_free(dpair[1]);
+
+	del_proxy_client_by_stream_id(pc->stream_id);
+	bufferevent_free(pair[0]);
+	bufferevent_free(pair[1]);
+	close(echo_fd);
+	control_set_logged_in_for_test(0);
+	close_main_control();
+	clear_all_proxy_client();
+	free_all_proxy_services();
+	free_common_config();
+	printf("PASS: test_encrypted_udp_tail_and_dns_cancel\n");
+}
+
+/* ========================================================================
+ * 18. static_file sibling-prefix traversal, XSS escape & Wire v2 data_tail flush
+ * ======================================================================== */
+static void test_static_file_security_and_v2_tail(void)
+{
+	char pub_dir[128], sec_dir[128], ok_file[160], xss_file[160], sec_file[160];
+	snprintf(pub_dir, sizeof(pub_dir), "/tmp/xfrpc_sf_%d", getpid());
+	snprintf(sec_dir, sizeof(sec_dir), "/tmp/xfrpc_sf_%d_secret", getpid());
+	mkdir(pub_dir, 0755);
+	mkdir(sec_dir, 0755);
+
+	snprintf(ok_file, sizeof(ok_file), "%s/ok.txt", pub_dir);
+	snprintf(xss_file, sizeof(xss_file), "%s/a<script>b.txt", pub_dir);
+	snprintf(sec_file, sizeof(sec_file), "%s/leak.txt", sec_dir);
+
+	FILE *f = fopen(ok_file, "w"); assert(f); fputs("SAFE_STATIC_OK", f); fclose(f);
+	f = fopen(xss_file, "w"); assert(f); fputs("x", f); fclose(f);
+	f = fopen(sec_file, "w"); assert(f); fputs("TOP_SECRET_LEAK", f); fclose(f);
+
+	char toml_path[128];
+	snprintf(toml_path, sizeof(toml_path), "/tmp/xfrpc_sf_%d.toml", getpid());
+	f = fopen(toml_path, "w");
+	assert(f != NULL);
+	fprintf(f,
+		"serverAddr = \"127.0.0.1\"\nserverPort = 20900\n"
+		"transport.wireProtocol = \"v2\"\ntransport.tcpMux = false\n\n"
+		"[[proxies]]\nname = \"sf\"\ntype = \"tcp\"\nremotePort = 20995\n"
+		"plugin.type = \"static_file\"\nplugin.localPath = \"%s\"\n",
+		pub_dir);
+	fclose(f);
+	load_config(toml_path);
+	unlink(toml_path);
+
+	init_main_control();
+	struct control *ctl = get_main_control();
+	control_set_logged_in_for_test(1);
+
+	/* A. Sibling-prefix traversal (/../xfrpc_sf_<pid>_secret/leak.txt) must be rejected */
+	{
+		int sp[2];
+		assert(socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, sp) == 0);
+		struct bufferevent *cbev = bufferevent_socket_new(ctl->connect_base, sp[0], BEV_OPT_CLOSE_ON_FREE);
+		assert(cbev != NULL);
+		bufferevent_enable(cbev, EV_READ | EV_WRITE);
+		struct proxy_client *pc = new_proxy_client();
+		uint32_t sid = pc->stream_id;
+		pc->base = ctl->connect_base;
+		pc->ctl_bev = cbev;
+		pc->ps = get_proxy_service("sf");
+		start_xfrp_tunnel(pc);
+		assert(get_proxy_client(sid) == pc);
+
+		char req[256];
+		int rlen = snprintf(req, sizeof(req),
+			"GET /../xfrpc_sf_%d_secret/leak.txt HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+			getpid());
+		assert(bufferevent_write(pc->local_proxy_bev, req, (size_t)rlen) == 0);
+		char resp[1024] = {0};
+		size_t rtot = 0;
+		for (int i = 0; i < 15 && rtot + 1 < sizeof(resp); i++) {
+			struct timeval tv = {0, 5000};
+			event_base_loopexit(ctl->connect_base, &tv);
+			event_base_dispatch(ctl->connect_base);
+			ssize_t rn = recv(sp[1], resp + rtot, sizeof(resp) - 1 - rtot, MSG_DONTWAIT);
+			if (rn > 0) rtot += (size_t)rn;
+			else if (rn == 0) break;
+		}
+		assert(strstr(resp, "TOP_SECRET_LEAK") == NULL);
+		assert(strstr(resp, "403") != NULL || strstr(resp, "404") != NULL);
+		if (get_proxy_client(sid) == pc)
+			del_proxy_client_by_stream_id(sid);
+		close(sp[1]);
+	}
+
+	/* B. Directory listing must HTML-escape '<script>' */
+	{
+		int sp[2];
+		assert(socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, sp) == 0);
+		struct bufferevent *cbev = bufferevent_socket_new(ctl->connect_base, sp[0], BEV_OPT_CLOSE_ON_FREE);
+		assert(cbev != NULL);
+		bufferevent_enable(cbev, EV_READ | EV_WRITE);
+		struct proxy_client *pc = new_proxy_client();
+		uint32_t sid = pc->stream_id;
+		pc->base = ctl->connect_base;
+		pc->ctl_bev = cbev;
+		pc->ps = get_proxy_service("sf");
+		start_xfrp_tunnel(pc);
+		assert(get_proxy_client(sid) == pc);
+
+		const char *req = "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+		assert(bufferevent_write(pc->local_proxy_bev, req, strlen(req)) == 0);
+		char resp[2048] = {0};
+		size_t rtot = 0;
+		for (int i = 0; i < 15 && rtot + 1 < sizeof(resp); i++) {
+			struct timeval tv = {0, 5000};
+			event_base_loopexit(ctl->connect_base, &tv);
+			event_base_dispatch(ctl->connect_base);
+			ssize_t rn = recv(sp[1], resp + rtot, sizeof(resp) - 1 - rtot, MSG_DONTWAIT);
+			if (rn > 0) rtot += (size_t)rn;
+			else if (rn == 0) break;
+		}
+		assert(strstr(resp, "a&lt;script&gt;b.txt") != NULL);
+		assert(strstr(resp, "a<script>b.txt") == NULL);
+		if (get_proxy_client(sid) == pc)
+			del_proxy_client_by_stream_id(sid);
+		close(sp[1]);
+	}
+
+	/* C. Wire v2 TypeStartWorkConn + coalesced HTTP GET data_tail flushed immediately to std_plugin */
+	{
+		int sp[2];
+		assert(socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, sp) == 0);
+		struct bufferevent *cbev = bufferevent_socket_new(ctl->connect_base, sp[0], BEV_OPT_CLOSE_ON_FREE);
+		assert(cbev != NULL);
+		bufferevent_enable(cbev, EV_READ | EV_WRITE);
+		struct proxy_client *pc = new_proxy_client();
+		uint32_t sid = pc->stream_id;
+		pc->base = ctl->connect_base;
+		pc->ctl_bev = cbev;
+
+		const char *swc_json = "{\"proxy_name\":\"sf\"}";
+		uint8_t *v2_frame = NULL;
+		size_t v2_flen = 0;
+		assert(wire_v2_encode_message(TypeStartWorkConn, swc_json, strlen(swc_json),
+		                              &v2_frame, &v2_flen) == 0);
+		const char *http_get = "GET /ok.txt HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+		size_t get_len = strlen(http_get);
+		size_t tot = WIRE_V2_MAGIC_LEN + v2_flen + get_len;
+		uint8_t *chunk = malloc(tot);
+		assert(chunk != NULL);
+		memcpy(chunk, WIRE_V2_MAGIC, WIRE_V2_MAGIC_LEN);
+		memcpy(chunk + WIRE_V2_MAGIC_LEN, v2_frame, v2_flen);
+		memcpy(chunk + WIRE_V2_MAGIC_LEN + v2_flen, http_get, get_len);
+		free(v2_frame);
+
+		handle_frps_msg(chunk, (int)tot, pc);
+		free(chunk);
+
+		char resp[1024] = {0};
+		size_t rtot = 0;
+		for (int i = 0; i < 15 && rtot + 1 < sizeof(resp); i++) {
+			struct timeval tv = {0, 5000};
+			event_base_loopexit(ctl->connect_base, &tv);
+			event_base_dispatch(ctl->connect_base);
+			ssize_t rn = recv(sp[1], resp + rtot, sizeof(resp) - 1 - rtot, MSG_DONTWAIT);
+			if (rn > 0) rtot += (size_t)rn;
+			else if (rn == 0) break;
+		}
+		assert(strstr(resp, "200 OK") != NULL);
+		assert(strstr(resp, "SAFE_STATIC_OK") != NULL);
+		if (get_proxy_client(sid) == pc)
+			del_proxy_client_by_stream_id(sid);
+		close(sp[1]);
+	}
+
+	wire_v2_reset();
+	control_set_logged_in_for_test(0);
+	close_main_control();
+	clear_all_proxy_client();
+	free_all_proxy_services();
+	free_common_config();
+	unlink(ok_file);
+	unlink(xss_file);
+	unlink(sec_file);
+	rmdir(pub_dir);
+	rmdir(sec_dir);
+	printf("PASS: test_static_file_security_and_v2_tail\n");
+}
+
+/* ========================================================================
+ * 19. instaloader arg whitelist / "stop" non-exit & XTCP raw UDP encryption security
+ * ======================================================================== */
+static void send_local_http_post(struct event_base *base, uint16_t port,
+                                 const char *body, size_t body_len,
+                                 char *out_resp, size_t out_sz)
+{
+	int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+	assert(fd >= 0);
+	struct sockaddr_in sin = {0};
+	sin.sin_family = AF_INET;
+	sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	sin.sin_port = htons(port);
+	(void)connect(fd, (struct sockaddr *)&sin, sizeof(sin));
+
+	for (int i = 0; i < 5; i++) {
+		struct timeval tv = {0, 5000};
+		event_base_loopexit(base, &tv);
+		event_base_dispatch(base);
+	}
+
+	char hdr[256];
+	int hlen = snprintf(hdr, sizeof(hdr),
+		"POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
+		"Content-Length: %zu\r\nConnection: close\r\n\r\n", body_len);
+	assert(send(fd, hdr, (size_t)hlen, 0) == hlen);
+	size_t off = 0;
+	while (off < body_len) {
+		ssize_t w = send(fd, body + off, body_len - off, 0);
+		if (w > 0) {
+			off += (size_t)w;
+		} else {
+			struct timeval tv = {0, 5000};
+			event_base_loopexit(base, &tv);
+			event_base_dispatch(base);
+		}
+	}
+
+	size_t rtot = 0;
+	for (int i = 0; i < 15 && rtot + 1 < out_sz; i++) {
+		struct timeval tv = {0, 5000};
+		event_base_loopexit(base, &tv);
+		event_base_dispatch(base);
+		ssize_t rn = recv(fd, out_resp + rtot, out_sz - 1 - rtot, MSG_DONTWAIT);
+		if (rn > 0) rtot += (size_t)rn;
+		else if (rn == 0) break;
+	}
+	out_resp[rtot] = '\0';
+	close(fd);
+}
+
+static void test_instaloader_and_xtcp_raw_udp_security(void)
+{
+	/* A. XTCP raw UDP encrypted chunking (>1400B), spoofed-peer drop & <=16B short-frame drop */
+	assert(xtcp_client_selftest_raw_udp_relay() == 0);
+
+	/* B. instaloader HTTP handler rejects '&', leading '-', >=4096B body, and ignores "stop" without exit() */
+	struct event_base *base = event_base_new();
+	struct evhttp *http = evhttp_new(base);
+	assert(base && http);
+	evhttp_set_cb(http, "/", instaloader_http_post_cb, NULL);
+	struct evhttp_bound_socket *bs = evhttp_bind_socket_with_handle(http, "127.0.0.1", 0);
+	assert(bs != NULL);
+	evutil_socket_t lfd = evhttp_bound_socket_get_fd(bs);
+	struct sockaddr_in bsin = {0};
+	socklen_t blen = sizeof(bsin);
+	assert(getsockname(lfd, (struct sockaddr *)&bsin, &blen) == 0);
+	uint16_t port = ntohs(bsin.sin_port);
+
+	char resp[1024];
+	const char *bad_amp = "{\"action\":\"download\",\"profile\":\"target&id\"}";
+	send_local_http_post(base, port, bad_amp, strlen(bad_amp), resp, sizeof(resp));
+	assert(strstr(resp, "failed to parse command") != NULL);
+
+	const char *bad_dash = "{\"action\":\"download\",\"profile\":\"-o/tmp/pwn\"}";
+	send_local_http_post(base, port, bad_dash, strlen(bad_dash), resp, sizeof(resp));
+	assert(strstr(resp, "failed to parse command") != NULL);
+
+	char huge[4200];
+	memset(huge, 'A', sizeof(huge));
+	send_local_http_post(base, port, huge, sizeof(huge), resp, sizeof(resp));
+	assert(strstr(resp, "data length is too long") != NULL);
+
+	const char *stop_cmd = "{\"action\":\"stop\"}";
+	send_local_http_post(base, port, stop_cmd, strlen(stop_cmd), resp, sizeof(resp));
+	assert(strstr(resp, "\"status\": \"ok\"") != NULL);
+	usleep(20000); /* allow detached stop worker to free(param) cleanly */
+
+	evhttp_free(http);
+	event_base_free(base);
+	printf("PASS: test_instaloader_and_xtcp_raw_udp_security\n");
+}
+
 int main(void)
 {
 	signal(SIGPIPE, SIG_IGN);
@@ -1867,6 +2546,12 @@ int main(void)
 	test_httpd_and_tcp_redir_reload();
 	test_udp_deferred_delete_in_cb();
 	test_xtcp_nathole_clamp();
+	test_pbkdf2_frp_kat_and_compress_encrypt();
+	test_tcpmux_close_inside_data_cb();
+	test_visitor_ctrl_bounds_and_sudp_coalesced();
+	test_encrypted_udp_tail_and_dns_cancel();
+	test_static_file_security_and_v2_tail();
+	test_instaloader_and_xtcp_raw_udp_security();
 	printf("ALL UNIT TESTS PASSED!\n");
 	return 0;
 }

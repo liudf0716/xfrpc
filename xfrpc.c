@@ -60,9 +60,17 @@ static void start_xfrpc_local_service(void)
 			debug(LOG_ERR, "plugin 'telnetd' is disabled at build time; rebuild with -DENABLE_UNSAFE_PLUGINS=ON");
 #endif
 		} else if (strcmp(ps->plugin, "instaloader") == 0) {
+#ifdef XFRPC_ENABLE_UNSAFE_PLUGINS
 			start_instaloader_service(ps->local_port);
+#else
+			debug(LOG_ERR, "plugin 'instaloader' is disabled at build time; rebuild with -DENABLE_UNSAFE_PLUGINS=ON");
+#endif
 		} else if (strcmp(ps->plugin, "youtubedl") == 0) {
+#ifdef XFRPC_ENABLE_UNSAFE_PLUGINS
 			start_youtubedl_service(ps->local_port);
+#else
+			debug(LOG_ERR, "plugin 'youtubedl' is disabled at build time; rebuild with -DENABLE_UNSAFE_PLUGINS=ON");
+#endif
 		} else if (strcmp(ps->plugin, "instaloader_redir") == 0) {
 			start_tcp_redir_service(ps);
 		} else if (strcmp(ps->plugin, "httpd") == 0) {

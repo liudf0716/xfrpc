@@ -1,28 +1,45 @@
-name: compile xfrpc in ubuntu-latest 
+name: CI
 
 on:
-  # Only manual trigger from Actions tab
+  push:
+  pull_request:
   workflow_dispatch:
 
 jobs:
-  build:
-
+  build-and-test:
     runs-on: ubuntu-24.04
-
     steps:
-    - uses: actions/checkout@v2
-    
-    - name: prepare build environment
-      run: |
-        sudo apt-get update
-        sudo apt-get install -y libjson-c-dev libevent-dev libssl-dev gcc-14 g++-14
+      - uses: actions/checkout@v4
 
-    - name: compile xfrpc
-      env:
-        CC: gcc-14
-        CXX: g++-14
-      run: |
-        mkdir build
-        cd build
-        cmake ..
-        make
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            cmake libjson-c-dev libevent-dev libssl-dev zlib1g-dev \
+            libngtcp2-dev libngtcp2-crypto-ossl-dev shellcheck
+
+      - name: Verify DCO Signed-off-by trailer
+        run: git log -n 1 --format=%B | grep -Eq '^Signed-off-by: .+ <.+@.+>'
+
+      - name: Lint shell scripts
+        run: shellcheck update_version.sh
+
+      - name: Build & test Release (safe plugins default)
+        run: |
+          cmake -S . -B build-rel \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DENABLE_QUIC=ON \
+            -DBUILD_TESTING=ON \
+            -DENABLE_UNSAFE_PLUGINS=OFF
+          cmake --build build-rel -j$(nproc)
+          ctest --test-dir build-rel --output-on-failure
+
+      - name: Build & test Debug ASan/LSan (with unsafe plugins)
+        run: |
+          cmake -S . -B build-asan \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DENABLE_QUIC=ON \
+            -DBUILD_TESTING=ON \
+            -DENABLE_UNSAFE_PLUGINS=ON
+          cmake --build build-asan -j$(nproc)
+          ctest --test-dir build-asan --output-on-failure

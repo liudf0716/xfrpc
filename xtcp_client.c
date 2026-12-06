@@ -1276,3 +1276,146 @@ void cleanup_xtcp_clients(void)
 	}
 	client_stun_cache_count = 0;
 }
+
+int xtcp_client_selftest_raw_udp_relay(void)
+{
+	int sess_fd = socket(AF_INET, SOCK_DGRAM, 0);
+	int peer_fd = socket(AF_INET, SOCK_DGRAM, 0);
+	int spoof_fd = socket(AF_INET, SOCK_DGRAM, 0);
+	if (sess_fd < 0 || peer_fd < 0 || spoof_fd < 0) {
+		if (sess_fd >= 0) close(sess_fd);
+		if (peer_fd >= 0) close(peer_fd);
+		if (spoof_fd >= 0) close(spoof_fd);
+		return -1;
+	}
+
+	struct sockaddr_in saddr, paddr, spaddr;
+	memset(&saddr, 0, sizeof(saddr));
+	saddr.sin_family = AF_INET;
+	saddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	paddr = saddr;
+	spaddr = saddr;
+
+	socklen_t slen = sizeof(saddr), plen = sizeof(paddr), splen = sizeof(spaddr);
+	if (bind(sess_fd, (struct sockaddr *)&saddr, sizeof(saddr)) < 0 ||
+	    getsockname(sess_fd, (struct sockaddr *)&saddr, &slen) < 0 ||
+	    bind(peer_fd, (struct sockaddr *)&paddr, sizeof(paddr)) < 0 ||
+	    getsockname(peer_fd, (struct sockaddr *)&paddr, &plen) < 0 ||
+	    bind(spoof_fd, (struct sockaddr *)&spaddr, sizeof(spaddr)) < 0 ||
+	    getsockname(spoof_fd, (struct sockaddr *)&spaddr, &splen) < 0) {
+		close(sess_fd);
+		close(peer_fd);
+		close(spoof_fd);
+		return -1;
+	}
+
+	struct event_base *base = event_base_new();
+	struct bufferevent *pair[2] = {NULL, NULL};
+	if (!base || bufferevent_pair_new(base, BEV_OPT_CLOSE_ON_FREE, pair) < 0) {
+		if (base) event_base_free(base);
+		close(sess_fd);
+		close(peer_fd);
+		close(spoof_fd);
+		return -1;
+	}
+
+	bufferevent_enable(pair[0], EV_READ | EV_WRITE);
+	bufferevent_enable(pair[1], EV_READ | EV_WRITE);
+
+	struct xtcp_client_session sess;
+	memset(&sess, 0, sizeof(sess));
+	sess.base = base;
+	sess.state = XTCP_CLI_RELAY;
+	sess.udp_fd = sess_fd;
+	sess.peer_addr = paddr;
+	sess.local_bev = pair[0];
+	sess.use_encryption = 1;
+	sess.encoder = new_coder("xtcp_selftest_sk", "frp");
+	sess.decoder = new_coder("xtcp_selftest_sk", "frp");
+
+	int rc = -1;
+	/* 1. >1400B local payload must be chunked into <=1418B encrypted datagrams (never wrapping uint16_t) */
+	uint8_t big_plain[3200];
+	for (size_t i = 0; i < sizeof(big_plain); i++)
+		big_plain[i] = (uint8_t)((i * 37 + 11) & 0xff);
+	if (bufferevent_write(pair[1], big_plain, sizeof(big_plain)) != 0)
+		goto out;
+	xtcp_local_read_cb(pair[0], &sess);
+	if (evbuffer_get_length(bufferevent_get_input(pair[0])) != 0)
+		goto out;
+
+	uint8_t reassembled[3200];
+	size_t rpos = 0;
+	for (int pkt_idx = 0; pkt_idx < 3; pkt_idx++) {
+		uint8_t dgram[2048];
+		ssize_t dn = recv(peer_fd, dgram, sizeof(dgram), MSG_DONTWAIT);
+		if (dn <= 18 || dn > 1418)
+			goto out;
+		uint16_t flen = ntohs(*(uint16_t *)dgram);
+		if ((ssize_t)(2 + flen) != dn)
+			goto out;
+		uint8_t *dec = NULL;
+		size_t dlen = decrypt_data_with_iv(dgram + 18, (size_t)(flen - 16),
+		                                   sess.decoder, dgram + 2, &dec);
+		if (dlen == 0 || !dec || rpos + dlen > sizeof(reassembled)) {
+			free(dec);
+			goto out;
+		}
+		memcpy(reassembled + rpos, dec, dlen);
+		rpos += dlen;
+		free(dec);
+	}
+	if (rpos != sizeof(big_plain) || memcmp(reassembled, big_plain, sizeof(big_plain)) != 0)
+		goto out;
+
+	/* 2. Spoofed peer datagram must be dropped */
+	uint8_t iv[16] = {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16};
+	uint8_t *enc_ok = NULL;
+	size_t enc_ok_len = encrypt_data_with_iv((const uint8_t *)"REALPEER", 8, sess.encoder, iv, &enc_ok);
+	if (enc_ok_len != 8 || !enc_ok) {
+		free(enc_ok);
+		goto out;
+	}
+	uint8_t wire_pkt[2 + 16 + 8];
+	uint16_t wlen = htons(16 + 8);
+	memcpy(wire_pkt, &wlen, 2);
+	memcpy(wire_pkt + 2, iv, 16);
+	memcpy(wire_pkt + 18, enc_ok, 8);
+	free(enc_ok);
+
+	sendto(spoof_fd, wire_pkt, sizeof(wire_pkt), 0, (struct sockaddr *)&saddr, sizeof(saddr));
+	xtcp_client_tunnel_udp_recv_cb(sess_fd, EV_READ, &sess);
+	if (evbuffer_get_length(bufferevent_get_input(pair[1])) != 0)
+		goto out;
+
+	/* 3. Short frame (frame_len <= 16) from legitimate peer must NOT fall back to plaintext */
+	uint8_t short_pkt[2 + 8];
+	uint16_t sl = htons(8);
+	memcpy(short_pkt, &sl, 2);
+	memcpy(short_pkt + 2, "PLAINTXT", 8);
+	sendto(peer_fd, short_pkt, sizeof(short_pkt), 0, (struct sockaddr *)&saddr, sizeof(saddr));
+	xtcp_client_tunnel_udp_recv_cb(sess_fd, EV_READ, &sess);
+	if (evbuffer_get_length(bufferevent_get_input(pair[1])) != 0)
+		goto out;
+
+	/* 4. Valid encrypted frame from legitimate peer must decrypt into local_bev output -> pair[1] input */
+	sendto(peer_fd, wire_pkt, sizeof(wire_pkt), 0, (struct sockaddr *)&saddr, sizeof(saddr));
+	xtcp_client_tunnel_udp_recv_cb(sess_fd, EV_READ, &sess);
+	if (evbuffer_get_length(bufferevent_get_input(pair[1])) != 8)
+		goto out;
+	char got[9] = {0};
+	if (bufferevent_read(pair[1], got, 8) != 8 || memcmp(got, "REALPEER", 8) != 0)
+		goto out;
+
+	rc = 0;
+out:
+	free_encoder(sess.encoder);
+	free_encoder(sess.decoder);
+	bufferevent_free(pair[0]);
+	bufferevent_free(pair[1]);
+	event_base_free(base);
+	close(sess_fd);
+	close(peer_fd);
+	close(spoof_fd);
+	return rc;
+}

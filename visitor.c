@@ -831,7 +831,7 @@ static void visitor_start_session(struct event_base *base,
 
 		struct json_object *jreq = json_object_new_object();
 		json_object_object_add(jreq, "run_id",
-			json_object_new_string(lg->run_id ? lg->run_id : ""));
+			json_object_new_string((lg && lg->run_id) ? lg->run_id : ""));
 		json_object_object_add(jreq, "proxy_name",
 			json_object_new_string(sess->conf->server_name));
 		json_object_object_add(jreq, "sign_key",
@@ -894,7 +894,7 @@ static void visitor_start_session(struct event_base *base,
 
 		struct json_object *jreq = json_object_new_object();
 		json_object_object_add(jreq, "run_id",
-			json_object_new_string(lg->run_id ? lg->run_id : ""));
+			json_object_new_string((lg && lg->run_id) ? lg->run_id : ""));
 		json_object_object_add(jreq, "proxy_name",
 			json_object_new_string(sess->conf->server_name));
 		json_object_object_add(jreq, "sign_key",

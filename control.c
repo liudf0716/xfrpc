@@ -616,11 +616,34 @@ struct bufferevent *connect_server(struct event_base *base, const char *name, co
 		return NULL;
 	}
 
-	if (c_conf && c_conf->dial_server_timeout > 0 &&
-	    strcmp(name, c_conf->server_addr) == 0 && port == c_conf->server_port) {
+	int is_srv_target = (c_conf && strcmp(name, c_conf->server_addr) == 0 &&
+		port == c_conf->server_port);
+
+	// Wrap with TLS if enabled AND target is the frps server
+	{
+		int _tls_on = tls_is_enabled();
+		debug(LOG_DEBUG, "TLS check: tls_is_enabled=%d, name=%s, port=%d", _tls_on, name, port);
+	}
+
+	if (tls_is_enabled() && is_srv_target) {
+		debug(LOG_DEBUG, "TLS wrapping connection to %s:%d", name, port);
+		struct bufferevent *ssl_bev = tls_wrap_bev(base, bev);
+		if (!ssl_bev) {
+			debug(LOG_ERR, "Failed to wrap connection with TLS");
+			/* bev was consumed/freed by tls_wrap_bev on failure */
+			return NULL;
+		}
+		bev = ssl_bev;
+	}
+
+	if (is_srv_target && c_conf->dial_server_timeout > 0) {
 		struct timeval tv = { .tv_sec = c_conf->dial_server_timeout, .tv_usec = 0 };
 		bufferevent_set_timeouts(bev, NULL, &tv);
 	}
+
+	/* Dial through the underlying socket when using a TLS filter */
+	struct bufferevent *tcp_bev = bufferevent_get_underlying(bev);
+	if (tcp_bev == NULL) tcp_bev = bev;
 
 	// For IP addresses, connect directly without DNS
 	if (is_valid_ip_address(name)) {
@@ -630,7 +653,7 @@ struct bufferevent *connect_server(struct event_base *base, const char *name, co
 		sin.sin_addr.s_addr = inet_addr(name);
 		sin.sin_port = htons(port);
 
-		if (bufferevent_socket_connect(bev, (struct sockaddr *)&sin, sizeof(sin)) < 0) {
+		if (bufferevent_socket_connect(tcp_bev, (struct sockaddr *)&sin, sizeof(sin)) < 0) {
 			debug(LOG_ERR, "Direct IP connection failed to %s:%d", name, port);
 			bufferevent_free(bev);
 			return NULL;
@@ -638,7 +661,7 @@ struct bufferevent *connect_server(struct event_base *base, const char *name, co
 	}
 	// Otherwise use DNS resolution
 	else if (main_ctl && main_ctl->dnsbase) {
-		if (bufferevent_socket_connect_hostname(bev, main_ctl->dnsbase, 
+		if (bufferevent_socket_connect_hostname(tcp_bev, main_ctl->dnsbase,
 											  AF_INET, name, port) < 0) {
 			debug(LOG_ERR, "DNS hostname connection failed to %s:%d", name, port);
 			bufferevent_free(bev);
@@ -652,7 +675,7 @@ struct bufferevent *connect_server(struct event_base *base, const char *name, co
 	}
 
 	// Disable Nagle's algorithm and configure TCP keepalive
-	int fd = bufferevent_getfd(bev);
+	int fd = bufferevent_getfd(tcp_bev);
 	if (fd >= 0) {
 		int one = 1;
 		setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
@@ -663,24 +686,6 @@ struct bufferevent *connect_server(struct event_base *base, const char *name, co
 			int idle = c_conf->dial_server_keepalive;
 			setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
 #endif
-		}
-	}
-
-	// Wrap with TLS if enabled AND target is the frps server
-	{
-		int _tls_on = tls_is_enabled();
-		debug(LOG_DEBUG, "TLS check: tls_is_enabled=%d, name=%s, port=%d", _tls_on, name, port);
-	}
-	if (tls_is_enabled()) {
-		if (c_conf && strcmp(name, c_conf->server_addr) == 0 && port == c_conf->server_port) {
-			debug(LOG_DEBUG, "TLS wrapping connection to %s:%d", name, port);
-			struct bufferevent *ssl_bev = tls_wrap_bev(base, bev);
-			if (!ssl_bev) {
-				debug(LOG_ERR, "Failed to wrap connection with TLS");
-				/* bev was consumed/freed by tls_wrap_bev on failure */
-				return NULL;
-			}
-			bev = ssl_bev;
 		}
 	}
 

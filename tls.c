@@ -186,24 +186,18 @@ struct bufferevent *tls_wrap_bev(struct event_base *base, struct bufferevent *be
 		return NULL;
 	}
 
-	/* Get the raw fd before freeing the plain bev */
+	/* Get the raw fd (may be -1: asynchronous dns still pending) */
 	evutil_socket_t fd = bufferevent_getfd(bev);
-	if (fd < 0) {
-		debug(LOG_ERR, "[TLS] Cannot get fd from bufferevent");
-		bufferevent_free(bev);
-		return NULL;
-	}
-
-	/* Detach fd from the plain bev so it survives bev_free */
-	debug(LOG_DEBUG, "[TLS] Wrapping fd %d with TLS", (int)fd);
-	bufferevent_setfd(bev, -1);
-	bufferevent_free(bev);
 
 	/* Create SSL object */
 	SSL *ssl = SSL_new(g_ssl_ctx);
 	if (!ssl) {
 		tls_log_errors("SSL_new");
-		evutil_closesocket(fd);
+		/*
+		 * bev still owns the fd by BEV_OPT_CLOSE_ON_FREE, the deferred
+		 * bufferevent destructor is the one and only close
+		 */
+		bufferevent_free(bev);
 		return NULL;
 	}
 
@@ -217,27 +211,75 @@ struct bufferevent *tls_wrap_bev(struct event_base *base, struct bufferevent *be
 	if (sni_host && sni_host[0] != '\0') {
 		struct in_addr addr4;
 		struct in6_addr addr6;
+		int  sni_okay;
 		int is_ip = (inet_pton(AF_INET, sni_host, &addr4) == 1 ||
 			     inet_pton(AF_INET6, sni_host, &addr6) == 1);
 		if (!is_ip) {
 			SSL_set_tlsext_host_name(ssl, sni_host);
 			debug(LOG_DEBUG, "[TLS] SNI set to: %s", sni_host);
-			if (SSL_set1_host(ssl, sni_host) != 1) {
+
+			sni_okay = (SSL_set1_host(ssl, sni_host) == 1);
+			if (!sni_okay) {
 				debug(LOG_ERR, "[TLS] SSL_set1_host failed for %s", sni_host);
-				SSL_free(ssl);
-				evutil_closesocket(fd);
-				return NULL;
 			}
 		} else {
 			X509_VERIFY_PARAM *param = SSL_get0_param(ssl);
-			if (!param || X509_VERIFY_PARAM_set1_ip_asc(param, sni_host) != 1) {
+
+			sni_okay = param && (X509_VERIFY_PARAM_set1_ip_asc(param, sni_host) == 1);
+			if (!sni_okay) {
 				debug(LOG_ERR, "[TLS] X509_VERIFY_PARAM_set1_ip_asc failed for %s", sni_host);
-				SSL_free(ssl);
-				evutil_closesocket(fd);
-				return NULL;
 			}
 		}
+
+		if (!sni_okay) {
+			SSL_free(ssl);
+			/* bev still owns the fd, do not close it here */
+			bufferevent_free(bev);
+			return NULL;
+		}
 	}
+
+	/*
+	 * No socket yet, the connection has not been started or DNS is still
+	 * pending. Wrap the plain bev and let the caller connect through
+	 * the return bev. TLS handshake begins once the socket is up.
+	 */
+	if (fd < 0) {
+		int legacy_fbyte = conf && !conf->tls_disable_custom_first_byte;
+		debug(LOG_DEBUG, "[TLS] No fd yet, wrap with SSL filter (legacy=%d)", legacy_fbyte);
+
+		if (legacy_fbyte) {
+			static const uint8_t custom_byte = 0x17;
+			bufferevent_write(bev, &custom_byte, 1);
+
+			struct bufferevent *ssl_bev = bufferevent_openssl_filter_new(base,
+				bev, ssl, BUFFEREVENT_SSL_CONNECTING, BEV_OPT_CLOSE_ON_FREE);
+			if (!ssl_bev) {
+				tls_log_errors("bufferevent_openssl_filter_new");
+				bufferevent_free(bev);
+				return NULL;
+			}
+
+			bufferevent_openssl_set_allow_dirty_shutdown(ssl_bev, 1);
+			return ssl_bev;
+		}
+
+		bufferevent_free(bev);
+		struct bufferevent *ssl_bev = bufferevent_openssl_socket_new(base,
+			-1, ssl, BUFFEREVENT_SSL_CONNECTING, BEV_OPT_CLOSE_ON_FREE | BEV_OPT_DEFER_CALLBACKS);
+		if (!ssl_bev) {
+			tls_log_errors("bufferevent_openssl_socket_new");
+			return NULL;
+		}
+		bufferevent_openssl_set_allow_dirty_shutdown(ssl_bev, 1);
+		debug(LOG_INFO, "[TLS] Connection will be wrapped with TLS on connect");
+		return ssl_bev;
+	}
+
+	/* Detach fd from the plain bev so it survives bev_free */
+	debug(LOG_DEBUG, "[TLS] Wrapping fd %d with TLS", (int)fd);
+	bufferevent_setfd(bev, -1);
+	bufferevent_free(bev);
 
 	/* Create SSL-wrapped bufferevent */
 	if (conf && !conf->tls_disable_custom_first_byte) {

@@ -138,31 +138,74 @@ static void hp_remote_event_cb(struct bufferevent *bev, short what, void *arg)
 	}
 }
 
+static int parse_strict_port(const char *s, int *out_port)
+{
+	if (!s || !*s || !isdigit((unsigned char)s[0]))
+		return -1;
+	char *end = NULL;
+	errno = 0;
+	long v = strtol(s, &end, 10);
+	if (errno != 0 || !end || *end != '\0' || v < 1 || v > 65535)
+		return -1;
+	*out_port = (int)v;
+	return 0;
+}
+
 static int parse_host_port(const char *hp, char *host, size_t hcap, int *port, int def_port)
 {
-	if (!hp || !*hp) return -1;
-	*port = def_port;
+	if (host && hcap > 0)
+		host[0] = '\0';
+	if (!hp || !*hp || !host || hcap < 2 || !port)
+		return -1;
+	int parsed_port = def_port;
 	if (hp[0] == '[') {
 		const char *rb = strchr(hp, ']');
 		if (!rb) return -1;
-		size_t len = (size_t)(rb - hp - 1);
-		if (len >= hcap) len = hcap - 1;
+		size_t len = (size_t)(rb - (hp + 1));
+		if (len == 0 || len >= hcap) return -1;
+		if (rb[1] == ':') {
+			if (parse_strict_port(rb + 2, &parsed_port) < 0)
+				return -1;
+		} else if (rb[1] != '\0') {
+			return -1;
+		} else if (parsed_port < 1 || parsed_port > 65535) {
+			return -1;
+		}
 		memcpy(host, hp + 1, len);
 		host[len] = '\0';
-		if (rb[1] == ':') *port = atoi(rb + 2);
+		*port = parsed_port;
 		return 0;
 	}
 	const char *colon = strchr(hp, ':');
 	if (colon) {
 		size_t len = (size_t)(colon - hp);
-		if (len >= hcap) len = hcap - 1;
+		if (len == 0 || len >= hcap) return -1;
+		if (parse_strict_port(colon + 1, &parsed_port) < 0)
+			return -1;
 		memcpy(host, hp, len);
 		host[len] = '\0';
-		*port = atoi(colon + 1);
-	} else {
-		snprintf(host, hcap, "%s", hp);
+		*port = parsed_port;
+		return 0;
 	}
-	return (*host && *port > 0) ? 0 : -1;
+	size_t len = strlen(hp);
+	if (len == 0 || len >= hcap || parsed_port < 1 || parsed_port > 65535)
+		return -1;
+	memcpy(host, hp, len + 1);
+	*port = parsed_port;
+	return 0;
+}
+
+int std_plugin_parse_host_port(const char *hp, char *host, size_t hcap, int *port, int def_port)
+{
+	return parse_host_port(hp, host, hcap, port, def_port);
+}
+
+static void hp_send_bad_request(struct bufferevent *bev, struct std_plugin_ctx *ctx, char *hdr)
+{
+	static const char bad[] = "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n";
+	bufferevent_write(bev, bad, sizeof(bad) - 1);
+	free(hdr);
+	http_proxy_close(ctx);
 }
 
 static void hp_pair_read_cb(struct bufferevent *bev, void *arg)
@@ -193,10 +236,7 @@ static void hp_pair_read_cb(struct bufferevent *bev, void *arg)
 	hdr[hdr_len] = '\0';
 
 	if (memchr(hdr, '\0', hdr_len) != NULL) {
-		static const char bad[] = "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n";
-		bufferevent_write(bev, bad, sizeof(bad) - 1);
-		free(hdr);
-		http_proxy_close(ctx);
+		hp_send_bad_request(bev, ctx, hdr);
 		return;
 	}
 
@@ -217,10 +257,7 @@ static void hp_pair_read_cb(struct bufferevent *bev, void *arg)
 	char method[32] = {0}, target[1024] = {0}, version[32] = {0};
 	const char *eol = strstr(hdr, "\r\n");
 	if (!eol || sscanf(hdr, "%31s %1023s %31s", method, target, version) != 3) {
-		static const char bad[] = "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n";
-		bufferevent_write(bev, bad, sizeof(bad) - 1);
-		free(hdr);
-		http_proxy_close(ctx);
+		hp_send_bad_request(bev, ctx, hdr);
 		return;
 	}
 
@@ -231,7 +268,7 @@ static void hp_pair_read_cb(struct bufferevent *bev, void *arg)
 	if (strcasecmp(method, "CONNECT") == 0) {
 		ctx->is_connect = 1;
 		if (parse_host_port(target, host, sizeof(host), &port, 443) < 0) {
-			free(hdr);
+			hp_send_bad_request(bev, ctx, hdr);
 			return;
 		}
 	} else {
@@ -241,10 +278,16 @@ static void hp_pair_read_cb(struct bufferevent *bev, void *arg)
 			const char *slash = strchr(hp, '/');
 			char hpbuf[300];
 			size_t hplen = slash ? (size_t)(slash - hp) : strlen(hp);
-			if (hplen >= sizeof(hpbuf)) hplen = sizeof(hpbuf) - 1;
+			if (hplen >= sizeof(hpbuf)) {
+				hp_send_bad_request(bev, ctx, hdr);
+				return;
+			}
 			memcpy(hpbuf, hp, hplen);
 			hpbuf[hplen] = '\0';
-			parse_host_port(hpbuf, host, sizeof(host), &port, 80);
+			if (parse_host_port(hpbuf, host, sizeof(host), &port, 80) < 0) {
+				hp_send_bad_request(bev, ctx, hdr);
+				return;
+			}
 			path = slash ? slash : "/";
 		} else {
 			/* Look for Host: header */
@@ -257,10 +300,16 @@ static void hp_pair_read_cb(struct bufferevent *bev, void *arg)
 					while (v < nl && (*v == ' ' || *v == '\t')) v++;
 					char hpbuf[300];
 					size_t l = (size_t)(nl - v);
-					if (l >= sizeof(hpbuf)) l = sizeof(hpbuf) - 1;
+					if (l >= sizeof(hpbuf)) {
+						hp_send_bad_request(bev, ctx, hdr);
+						return;
+					}
 					memcpy(hpbuf, v, l);
 					hpbuf[l] = '\0';
-					parse_host_port(hpbuf, host, sizeof(host), &port, 80);
+					if (parse_host_port(hpbuf, host, sizeof(host), &port, 80) < 0) {
+						hp_send_bad_request(bev, ctx, hdr);
+						return;
+					}
 					break;
 				}
 				p = nl + 2;
@@ -269,10 +318,7 @@ static void hp_pair_read_cb(struct bufferevent *bev, void *arg)
 	}
 
 	if (!*host) {
-		static const char bad[] = "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n";
-		bufferevent_write(bev, bad, sizeof(bad) - 1);
-		free(hdr);
-		http_proxy_close(ctx);
+		hp_send_bad_request(bev, ctx, hdr);
 		return;
 	}
 
@@ -361,6 +407,17 @@ static void sf_finish_response(struct bufferevent *bev)
 	bufferevent_flush(bev, EV_WRITE, BEV_FINISHED);
 }
 
+static void sf_send_resp(struct bufferevent *bev, const char *resp, size_t len, char *hdr)
+{
+	bufferevent_write(bev, resp, len);
+	free(hdr);
+	sf_finish_response(bev);
+}
+
+#define SF_RESP_400 "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+#define SF_RESP_404 "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot Found"
+#define SF_RESP_403 "HTTP/1.1 403 Forbidden\r\nContent-Length: 9\r\nConnection: close\r\n\r\nForbidden"
+
 static void sf_pair_read_cb(struct bufferevent *bev, void *arg)
 {
 	struct std_plugin_ctx *ctx = (struct std_plugin_ctx *)arg;
@@ -370,9 +427,7 @@ static void sf_pair_read_cb(struct bufferevent *bev, void *arg)
 	struct evbuffer_ptr eoh = evbuffer_search(in, "\r\n\r\n", 4, NULL);
 	if (eoh.pos < 0) {
 		if (evbuffer_get_length(in) > 32768) {
-			static const char bad[] = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-			bufferevent_write(bev, bad, sizeof(bad) - 1);
-			sf_finish_response(bev);
+			sf_send_resp(bev, SF_RESP_400, sizeof(SF_RESP_400) - 1, NULL);
 		}
 		return;
 	}
@@ -384,10 +439,7 @@ static void sf_pair_read_cb(struct bufferevent *bev, void *arg)
 	hdr[hdr_len] = '\0';
 
 	if (memchr(hdr, '\0', hdr_len) != NULL) {
-		static const char bad[] = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-		bufferevent_write(bev, bad, sizeof(bad) - 1);
-		free(hdr);
-		sf_finish_response(bev);
+		sf_send_resp(bev, SF_RESP_400, sizeof(SF_RESP_400) - 1, hdr);
 		return;
 	}
 
@@ -398,18 +450,13 @@ static void sf_pair_read_cb(struct bufferevent *bev, void *arg)
 			"HTTP/1.1 401 Unauthorized\r\n"
 			"WWW-Authenticate: Basic realm=\"frp\"\r\n"
 			"Content-Length: 0\r\nConnection: close\r\n\r\n";
-		bufferevent_write(bev, unauth, sizeof(unauth) - 1);
-		free(hdr);
-		sf_finish_response(bev);
+		sf_send_resp(bev, unauth, sizeof(unauth) - 1, hdr);
 		return;
 	}
 
 	char method[16] = {0}, req_path[1024] = {0};
 	if (sscanf(hdr, "%15s %1023s", method, req_path) != 2) {
-		static const char bad[] = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-		bufferevent_write(bev, bad, sizeof(bad) - 1);
-		free(hdr);
-		sf_finish_response(bev);
+		sf_send_resp(bev, SF_RESP_400, sizeof(SF_RESP_400) - 1, hdr);
 		return;
 	}
 	free(hdr);
@@ -428,9 +475,7 @@ static void sf_pair_read_cb(struct bufferevent *bev, void *arg)
 
 	char root_real[PATH_MAX];
 	if (!ps->s_root_dir || !realpath(ps->s_root_dir, root_real)) {
-		static const char nf[] = "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot Found";
-		bufferevent_write(bev, nf, sizeof(nf) - 1);
-		sf_finish_response(bev);
+		sf_send_resp(bev, SF_RESP_404, sizeof(SF_RESP_404) - 1, NULL);
 		return;
 	}
 
@@ -443,17 +488,13 @@ static void sf_pair_read_cb(struct bufferevent *bev, void *arg)
 	    (strcmp(root_real, "/") != 0 &&
 	     target_real[rlen] != '/' &&
 	     target_real[rlen] != '\0')) {
-		static const char nf[] = "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot Found";
-		bufferevent_write(bev, nf, sizeof(nf) - 1);
-		sf_finish_response(bev);
+		sf_send_resp(bev, SF_RESP_404, sizeof(SF_RESP_404) - 1, NULL);
 		return;
 	}
 
 	struct stat st;
 	if (stat(target_real, &st) != 0) {
-		static const char nf[] = "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot Found";
-		bufferevent_write(bev, nf, sizeof(nf) - 1);
-		sf_finish_response(bev);
+		sf_send_resp(bev, SF_RESP_404, sizeof(SF_RESP_404) - 1, NULL);
 		return;
 	}
 
@@ -504,9 +545,7 @@ static void sf_pair_read_cb(struct bufferevent *bev, void *arg)
 
 	int ffd = open(target_real, O_RDONLY);
 	if (ffd < 0) {
-		static const char nf[] = "HTTP/1.1 403 Forbidden\r\nContent-Length: 9\r\nConnection: close\r\n\r\nForbidden";
-		bufferevent_write(bev, nf, sizeof(nf) - 1);
-		sf_finish_response(bev);
+		sf_send_resp(bev, SF_RESP_403, sizeof(SF_RESP_403) - 1, NULL);
 		return;
 	}
 

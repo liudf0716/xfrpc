@@ -162,6 +162,11 @@ void handle_tcp_mux_ping(struct tcp_mux_header *tmux_hdr);
 void handle_tcp_mux_go_away(struct tcp_mux_header *tmux_hdr);
 
 /**
+ * @brief Clamps available bytes against send_window and DEFAULT_MAX_FRAME_SIZE in size_t before narrowing to uint32_t.
+ */
+uint32_t tmux_calc_send_len(size_t available, uint32_t send_window);
+
+/**
  * @brief Writes data from an evbuffer to a tmux stream with flow control.
  *
  * Sends one DATA frame (header + payload) and drains payload bytes from @p src.

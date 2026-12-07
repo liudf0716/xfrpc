@@ -293,6 +293,20 @@ if(BUILD_TESTING)
         COMMAND sh -c "for cfg in xfrpc_full.toml xfrpc.toml xfrpc_min.toml xfrpc.ini xfrpc_min.ini; do $<TARGET_FILE:xfrpc> verify -c ${CMAKE_SOURCE_DIR}/$cfg || exit 1; done"
     )
 
+    set(PROP_XFRPC_SOURCES ${src_xfrpc})
+    list(REMOVE_ITEM PROP_XFRPC_SOURCES main.c)
+    add_executable(test_prop_xfrpc test/test_prop_xfrpc.c ${PROP_XFRPC_SOURCES})
+    target_compile_options(test_prop_xfrpc PRIVATE -Wno-stringop-truncation -Wno-sign-compare -Wno-missing-field-initializers)
+    target_compile_definitions(test_prop_xfrpc PRIVATE
+        XFRPC_CERTS_DIR="${CMAKE_SOURCE_DIR}/test/e2e/certs"
+        XFRPC_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+    target_link_libraries(test_prop_xfrpc PRIVATE
+        ${EXTERNAL_LIBS}
+        ${SYSTEM_LIBS}
+        ${EXTRA_LIBS}
+    )
+    add_test(NAME prop_xfrpc COMMAND test_prop_xfrpc)
+
     if(HAS_QUIC AND NGTCP2_CRYPTO_BACKEND STREQUAL "openssl")
         set(TEST_XFRPC_SOURCES ${src_xfrpc})
         list(REMOVE_ITEM TEST_XFRPC_SOURCES main.c)

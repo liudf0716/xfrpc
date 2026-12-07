@@ -19,6 +19,7 @@
 #define WIRE_V2_FRAME_MESSAGE 16
 
 #define WIRE_V2_ALG_AES256GCM "aes-256-gcm"
+#define WIRE_V2_MAX_PAYLOAD (64U * 1024U)
 
 int wire_protocol_is_v2(void);
 void wire_v2_reset(void);

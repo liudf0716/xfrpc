@@ -165,9 +165,12 @@ static void
 yt_dlp_response(struct evhttp_request *req, char *result)
 {
     struct evbuffer *resp = evbuffer_new();
+    if (!resp)
+        return;
     evbuffer_add_printf(resp, "{\"status\": \"%s\"}", result);
     evhttp_add_header(evhttp_request_get_output_headers(req), "Content-Type", "application/json");
     evhttp_send_reply(req, HTTP_OK, "OK", resp);
+    evbuffer_free(resp);
 }
 
 // define yt-dlp read callback function
@@ -184,7 +187,6 @@ yt_dlp_read_cb(struct evhttp_request *req, void *args)
         yt_dlp_response(req, "data length is too long");
         return;
     }
-    debug(LOG_DEBUG, "yt-dlp: data: %s\n", data);
 
     // parse http post and get its json data
     evbuffer_copyout(input, data, len);

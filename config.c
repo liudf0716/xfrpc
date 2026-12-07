@@ -5,6 +5,7 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <stddef.h>
 #include <string.h>
 #include <assert.h>
 #include <time.h>
@@ -96,17 +97,70 @@ void free_common_config(void)
 	SAFE_FREE(c_conf);
 }
 
-/**
- * @brief Checks if a string value represents a boolean true
- *
- * @param val String value to check
- * @return int Returns 1 if true, 0 otherwise
- *
- * Considers "true" and "1" as true values
- */
 static int is_true(const char *val)
 {
 	return (val && (strcmp(val, "true") == 0 || strcmp(val, "1") == 0));
+}
+
+static void dup_set_string(char **field, const char *value, int require_nonnull)
+{
+	SAFE_FREE(*field);
+	*field = strdup(value);
+	if (require_nonnull)
+		assert(*field);
+}
+
+struct str_field_map {
+	const char *key;
+	size_t offset;
+	int require_nonnull;
+};
+
+struct int_field_map {
+	const char *key;
+	size_t offset;
+};
+
+static int apply_str_map_kv(void *base, const struct str_field_map *map, size_t n,
+                            const char *key, const char *val)
+{
+	for (size_t i = 0; i < n; i++) {
+		if (strcmp(key, map[i].key) == 0) {
+			dup_set_string((char **)((char *)base + map[i].offset), val, map[i].require_nonnull);
+			return 1;
+		}
+	}
+	return 0;
+}
+
+static int apply_int_map_kv(void *base, const struct int_field_map *map, size_t n,
+                            const char *key, const char *val)
+{
+	for (size_t i = 0; i < n; i++) {
+		if (strcmp(key, map[i].key) == 0) {
+			*(int *)((char *)base + map[i].offset) = atoi(val);
+			return 1;
+		}
+	}
+	return 0;
+}
+
+static char *trim_ws_inplace(char *s)
+{
+	while (*s == ' ' || *s == '\t')
+		s++;
+	size_t len = strlen(s);
+	while (len > 0 && (s[len - 1] == ' ' || s[len - 1] == '\t'))
+		s[--len] = '\0';
+	return s;
+}
+
+static void disable_tcp_mux_for_quic(void)
+{
+	if (c_conf->protocol && strcmp(c_conf->protocol, "quic") == 0 && c_conf->tcp_mux) {
+		debug(LOG_INFO, "QUIC protocol: disabling tcp_mux (QUIC provides native mux)");
+		c_conf->tcp_mux = 0;
+	}
 }
 
 /**
@@ -828,77 +882,71 @@ static int proxy_service_handler(void *user, const char *sect, const char *nm, c
 		HASH_ADD_KEYPTR(hh, all_ps, ps->proxy_name, strlen(ps->proxy_name), ps);
 	}
 
-	#define MATCH_NAME(s) strcmp(nm, s) == 0
-	#define SET_STRING_VALUE(field) do { \
-		SAFE_FREE(ps->field); \
-		ps->field = strdup(value); \
-		assert(ps->field); \
-	} while(0)
+	static const struct str_field_map ini_ps_str_map[] = {
+		{"local_ip", offsetof(struct proxy_service, local_ip), 1},
+		{"bind_addr", offsetof(struct proxy_service, bind_addr), 1},
+		{"http_user", offsetof(struct proxy_service, http_user), 1},
+		{"http_pwd", offsetof(struct proxy_service, http_pwd), 1},
+		{"request_headers", offsetof(struct proxy_service, request_headers), 1},
+		{"response_headers", offsetof(struct proxy_service, response_headers), 1},
+		{"subdomain", offsetof(struct proxy_service, subdomain), 1},
+		{"custom_domains", offsetof(struct proxy_service, custom_domains), 1},
+		{"locations", offsetof(struct proxy_service, locations), 1},
+		{"host_header_rewrite", offsetof(struct proxy_service, host_header_rewrite), 1},
+		{"group", offsetof(struct proxy_service, group), 1},
+		{"group_key", offsetof(struct proxy_service, group_key), 1},
+		{"plugin", offsetof(struct proxy_service, plugin), 1},
+		{"plugin_user", offsetof(struct proxy_service, plugin_user), 1},
+		{"plugin_pwd", offsetof(struct proxy_service, plugin_pwd), 1},
+		{"plugin_unix_path", offsetof(struct proxy_service, plugin_unix_path), 1},
+		{"plugin_crt_path", offsetof(struct proxy_service, plugin_crt_path), 1},
+		{"plugin_key_path", offsetof(struct proxy_service, plugin_key_path), 1},
+		{"plugin_host_header_rewrite", offsetof(struct proxy_service, plugin_host_header_rewrite), 1},
+		{"root_dir", offsetof(struct proxy_service, s_root_dir), 1},
+		{"multiplexer", offsetof(struct proxy_service, multiplexer), 1},
+		{"route_by_http_user", offsetof(struct proxy_service, route_by_http_user), 1},
+		{"sk", offsetof(struct proxy_service, sk), 1},
+		{"allow_users", offsetof(struct proxy_service, allow_users), 1},
+		{"health_check_type", offsetof(struct proxy_service, health_check_type), 1},
+		{"health_check_url", offsetof(struct proxy_service, health_check_url), 1},
+	};
+	static const struct int_field_map ini_ps_int_map[] = {
+		{"local_port", offsetof(struct proxy_service, local_port)},
+		{"remote_port", offsetof(struct proxy_service, remote_port)},
+		{"health_check_interval", offsetof(struct proxy_service, health_check_interval)},
+		{"health_check_timeout", offsetof(struct proxy_service, health_check_timeout)},
+		{"health_check_max_failed", offsetof(struct proxy_service, health_check_max_failed)},
+	};
 
-	// Process configuration parameters
-	if (MATCH_NAME("type")) {
+	if (strcmp(nm, "type") == 0) {
 		if (!get_valid_type(value)) {
 			debug(LOG_ERR, "Unsupported proxy type: %s", value);
 			exit(EXIT_FAILURE);
 		}
-		SET_STRING_VALUE(proxy_type);
-	}
-	else if (MATCH_NAME("local_ip")) SET_STRING_VALUE(local_ip);
-	else if (MATCH_NAME("bind_addr")) SET_STRING_VALUE(bind_addr);
-	else if (MATCH_NAME("local_port")) ps->local_port = atoi(value);
-	else if (MATCH_NAME("remote_port")) ps->remote_port = atoi(value);
-	else if (MATCH_NAME("use_encryption")) ps->use_encryption = is_true(value);
-	else if (MATCH_NAME("use_compression")) ps->use_compression = is_true(value);
-	else if (MATCH_NAME("http_user")) SET_STRING_VALUE(http_user);
-	else if (MATCH_NAME("http_pwd")) SET_STRING_VALUE(http_pwd);
-	else if (MATCH_NAME("request_headers")) SET_STRING_VALUE(request_headers);
-	else if (MATCH_NAME("response_headers")) SET_STRING_VALUE(response_headers);
-	else if (MATCH_NAME("subdomain")) SET_STRING_VALUE(subdomain);
-	else if (MATCH_NAME("custom_domains")) SET_STRING_VALUE(custom_domains);
-	else if (MATCH_NAME("locations")) SET_STRING_VALUE(locations);
-	else if (MATCH_NAME("host_header_rewrite")) SET_STRING_VALUE(host_header_rewrite);
-	else if (MATCH_NAME("group")) SET_STRING_VALUE(group);
-	else if (MATCH_NAME("group_key")) SET_STRING_VALUE(group_key);
-	else if (MATCH_NAME("plugin")) SET_STRING_VALUE(plugin);
-	else if (MATCH_NAME("plugin_user")) SET_STRING_VALUE(plugin_user);
-	else if (MATCH_NAME("plugin_pwd")) SET_STRING_VALUE(plugin_pwd);
-	else if (MATCH_NAME("plugin_unix_path")) SET_STRING_VALUE(plugin_unix_path);
-	else if (MATCH_NAME("plugin_crt_path")) SET_STRING_VALUE(plugin_crt_path);
-	else if (MATCH_NAME("plugin_key_path")) SET_STRING_VALUE(plugin_key_path);
-	else if (MATCH_NAME("plugin_host_header_rewrite")) SET_STRING_VALUE(plugin_host_header_rewrite);
-	else if (MATCH_NAME("plugin_local_addr")) {
+		dup_set_string(&ps->proxy_type, value, 1);
+	} else if (apply_str_map_kv(ps, ini_ps_str_map, sizeof(ini_ps_str_map)/sizeof(ini_ps_str_map[0]), nm, value)) {
+		return 1;
+	} else if (apply_int_map_kv(ps, ini_ps_int_map, sizeof(ini_ps_int_map)/sizeof(ini_ps_int_map[0]), nm, value)) {
+		return 1;
+	} else if (strcmp(nm, "use_encryption") == 0) {
+		ps->use_encryption = is_true(value);
+	} else if (strcmp(nm, "use_compression") == 0) {
+		ps->use_compression = is_true(value);
+	} else if (strcmp(nm, "plugin_local_addr") == 0) {
 		if (parse_local_addr(value, &ps->local_ip, &ps->local_port) < 0) {
 			debug(LOG_ERR, "Proxy [%s] error: Invalid plugin_local_addr [%s]", ps->proxy_name, value);
 		}
-	}
-	else if (MATCH_NAME("root_dir")) SET_STRING_VALUE(s_root_dir);
-	else if (MATCH_NAME("multiplexer")) SET_STRING_VALUE(multiplexer);
-	else if (MATCH_NAME("route_by_http_user")) SET_STRING_VALUE(route_by_http_user);
-	else if (MATCH_NAME("sk")) SET_STRING_VALUE(sk);
-	else if (MATCH_NAME("allow_users")) SET_STRING_VALUE(allow_users);
-	else if (MATCH_NAME("service_type")) ps->service_type = convert_service_type(value);
-	else if (MATCH_NAME("health_check_type")) SET_STRING_VALUE(health_check_type);
-	else if (MATCH_NAME("health_check_url")) SET_STRING_VALUE(health_check_url);
-	else if (MATCH_NAME("health_check_interval")) ps->health_check_interval = atoi(value);
-	else if (MATCH_NAME("health_check_timeout")) ps->health_check_timeout = atoi(value);
-	else if (MATCH_NAME("health_check_max_failed")) ps->health_check_max_failed = atoi(value);
-	else if (MATCH_NAME("start_time")) {
+	} else if (strcmp(nm, "service_type") == 0) {
+		ps->service_type = convert_service_type(value);
+	} else if (strcmp(nm, "start_time") == 0 || strcmp(nm, "end_time") == 0) {
 		int hour = atoi(value);
 		if (hour < 0 || hour > 23) {
-			debug(LOG_ERR, "Invalid start_time value: %s", value);
+			debug(LOG_ERR, "Invalid %s value: %s", nm, value);
 			exit(EXIT_FAILURE);
 		}
-		ps->start_time = hour;
-	}
-	else if (MATCH_NAME("end_time")) {
-		int hour = atoi(value);
-		if (hour < 0 || hour > 23) {
-			debug(LOG_ERR, "Invalid end_time value: %s", value);
-			exit(EXIT_FAILURE);
-		}
-		ps->end_time = hour;
-	}
-	else {
+		if (nm[0] == 's') ps->start_time = hour;
+		else ps->end_time = hour;
+	} else {
 		debug(LOG_ERR, "Unknown option %s in section %s", nm, sect);
 		return 0;
 	}
@@ -906,128 +954,58 @@ static int proxy_service_handler(void *user, const char *sect, const char *nm, c
 	return 1;
 }
 
-/**
- * @brief Handles parsing of the common section configuration parameters
- *
- * @param user Pointer to the common_conf structure to populate
- * @param section Current section name being parsed
- * @param name Parameter name being parsed
- * @param value Parameter value being parsed
- * @return int Returns 1 if parameter was handled, 0 otherwise
- *
- * This function processes the following common configuration parameters:
- * - server_addr: Server address to connect to
- * - server_port: Server port number
- * - heartbeat_interval: Interval between heartbeat messages
- * - heartbeat_timeout: Timeout for heartbeat responses
- * - token: Authentication token
- * - tcp_mux: TCP multiplexing flag
- *
- * @note Uses assert() to verify memory allocations
- */
 static int common_handler(void *user, const char *section, const char *name, const char *value)
 {
 	struct common_conf *config = (struct common_conf *)user;
-	
-	#define MATCH(s, n) strcmp(section, s) == 0 && strcmp(name, n) == 0
-	
-	if (MATCH("common", "server_addr")) {
-		SAFE_FREE(config->server_addr);
-		config->server_addr = strdup(value);
-		assert(config->server_addr);
-	} 
-	else if (MATCH("common", "server_port")) {
-		config->server_port = atoi(value);
+	if (strcmp(section, "common") != 0)
+		return 1;
+
+	static const struct str_field_map ini_common_str_map[] = {
+		{"server_addr", offsetof(struct common_conf, server_addr), 1},
+		{"token", offsetof(struct common_conf, auth_token), 1},
+		{"protocol", offsetof(struct common_conf, protocol), 0},
+		{"tls_cert_file", offsetof(struct common_conf, tls_cert_file), 0},
+		{"tls_key_file", offsetof(struct common_conf, tls_key_file), 0},
+		{"tls_trusted_ca_file", offsetof(struct common_conf, tls_trusted_ca_file), 0},
+		{"tls_server_name", offsetof(struct common_conf, tls_server_name), 0},
+		{"user", offsetof(struct common_conf, user), 0},
+		{"auth_method", offsetof(struct common_conf, auth_method), 0},
+		{"oidc_client_id", offsetof(struct common_conf, oidc_client_id), 0},
+		{"oidc_client_secret", offsetof(struct common_conf, oidc_client_secret), 0},
+		{"oidc_audience", offsetof(struct common_conf, oidc_audience), 0},
+		{"oidc_scope", offsetof(struct common_conf, oidc_scope), 0},
+		{"oidc_token_endpoint_url", offsetof(struct common_conf, oidc_token_endpoint_url), 0},
+		{"oidc_trusted_ca_file", offsetof(struct common_conf, oidc_trusted_ca_file), 0},
+	};
+	static const struct int_field_map ini_common_int_map[] = {
+		{"server_port", offsetof(struct common_conf, server_port)},
+		{"heartbeat_interval", offsetof(struct common_conf, heartbeat_interval)},
+		{"heartbeat_timeout", offsetof(struct common_conf, heartbeat_timeout)},
+		{"quic_bind_port", offsetof(struct common_conf, quic_bind_port)},
+	};
+
+	if (apply_str_map_kv(config, ini_common_str_map, sizeof(ini_common_str_map)/sizeof(ini_common_str_map[0]), name, value)) {
+		return 1;
 	}
-	else if (MATCH("common", "heartbeat_interval")) {
-		config->heartbeat_interval = atoi(value);
+	if (apply_int_map_kv(config, ini_common_int_map, sizeof(ini_common_int_map)/sizeof(ini_common_int_map[0]), name, value)) {
+		return 1;
 	}
-	else if (MATCH("common", "heartbeat_timeout")) {
-		config->heartbeat_timeout = atoi(value);
-	}
-	else if (MATCH("common", "token")) {
-		SAFE_FREE(config->auth_token);
-		config->auth_token = strdup(value);
-		assert(config->auth_token);
-	}
-	else if (MATCH("common", "tcp_mux")) {
-		config->tcp_mux = is_true(value);
-	}
-	else if (MATCH("common", "protocol")) {
-		SAFE_FREE(config->protocol);
-		config->protocol = strdup(value);
-	}
-	else if (MATCH("common", "wire_protocol")) {
-		SAFE_FREE(config->wire_protocol);
-		config->wire_protocol = strdup(value);
+	if (strcmp(name, "wire_protocol") == 0) {
+		dup_set_string(&config->wire_protocol, value, 0);
 		if (strcmp(value, "v1") != 0 && strcmp(value, "v2") != 0) {
 			debug(LOG_ERR, "INI: common.wire_protocol must be v1 or v2 (got %s)", value);
 			exit(1);
 		}
-	}
-	else if (MATCH("common", "quic_bind_port")) {
-		config->quic_bind_port = atoi(value);
-	}
-	/* TLS settings */
-	else if (MATCH("common", "tls_enable")) {
+	} else if (strcmp(name, "tcp_mux") == 0) {
+		config->tcp_mux = is_true(value);
+	} else if (strcmp(name, "tls_enable") == 0) {
 		config->tls_enable = is_true(value);
-	}
-	else if (MATCH("common", "tls_cert_file")) {
-		SAFE_FREE(config->tls_cert_file);
-		config->tls_cert_file = strdup(value);
-	}
-	else if (MATCH("common", "tls_key_file")) {
-		SAFE_FREE(config->tls_key_file);
-		config->tls_key_file = strdup(value);
-	}
-	else if (MATCH("common", "tls_trusted_ca_file")) {
-		SAFE_FREE(config->tls_trusted_ca_file);
-		config->tls_trusted_ca_file = strdup(value);
-	}
-	else if (MATCH("common", "tls_server_name")) {
-		SAFE_FREE(config->tls_server_name);
-		config->tls_server_name = strdup(value);
-	}
-	else if (MATCH("common", "disable_custom_tls_first_byte")) {
+	} else if (strcmp(name, "disable_custom_tls_first_byte") == 0) {
 		config->tls_disable_custom_first_byte = is_true(value);
-	}
-	else if (MATCH("common", "user")) {
-		SAFE_FREE(config->user);
-		config->user = strdup(value);
-	}
-	/* OIDC settings */
-	else if (MATCH("common", "auth_method")) {
-		SAFE_FREE(config->auth_method);
-		config->auth_method = strdup(value);
-	}
-	else if (MATCH("common", "oidc_client_id")) {
-		SAFE_FREE(config->oidc_client_id);
-		config->oidc_client_id = strdup(value);
-	}
-	else if (MATCH("common", "oidc_client_secret")) {
-		SAFE_FREE(config->oidc_client_secret);
-		config->oidc_client_secret = strdup(value);
-	}
-	else if (MATCH("common", "oidc_audience")) {
-		SAFE_FREE(config->oidc_audience);
-		config->oidc_audience = strdup(value);
-	}
-	else if (MATCH("common", "oidc_scope")) {
-		SAFE_FREE(config->oidc_scope);
-		config->oidc_scope = strdup(value);
-	}
-	else if (MATCH("common", "oidc_token_endpoint_url")) {
-		SAFE_FREE(config->oidc_token_endpoint_url);
-		config->oidc_token_endpoint_url = strdup(value);
-	}
-	else if (MATCH("common", "oidc_trusted_ca_file")) {
-		SAFE_FREE(config->oidc_trusted_ca_file);
-		config->oidc_trusted_ca_file = strdup(value);
-	}
-	else if (MATCH("common", "oidc_insecure_skip_verify")) {
+	} else if (strcmp(name, "oidc_insecure_skip_verify") == 0) {
 		config->oidc_insecure_skip_verify = is_true(value);
 	}
-	
+
 	return 1;
 }
 
@@ -1124,10 +1102,7 @@ static int is_name_in_start_list(const char *name)
 	int found = 0;
 	char *saveptr = NULL;
 	for (char *tok = strtok_r(copy, ",", &saveptr); tok; tok = strtok_r(NULL, ",", &saveptr)) {
-		while (*tok == ' ' || *tok == '\t') tok++;
-		size_t len = strlen(tok);
-		while (len > 0 && (tok[len - 1] == ' ' || tok[len - 1] == '\t'))
-			tok[--len] = '\0';
+		tok = trim_ws_inplace(tok);
 		if (strcmp(tok, name) == 0) {
 			found = 1;
 			break;
@@ -1194,29 +1169,28 @@ static int is_toml_file(const char *path)
 /**
  * @brief Set a string field on a proxy_service, freeing any previous value
  */
-static void ps_set_string(char **field, const char *value)
+static void load_toml_str_fields(void *sec, void *dst,
+                                 const struct str_field_map *map, size_t n)
 {
-	SAFE_FREE(*field);
-	*field = strdup(value);
-	assert(*field);
+	for (size_t i = 0; i < n; i++) {
+		const char *v = toml_get(sec, map[i].key);
+		if (v) {
+			dup_set_string((char **)((char *)dst + map[i].offset), v, map[i].require_nonnull);
+		}
+	}
 }
 
-/**
- * @brief Load common configuration from a parsed TOML document
- *
- * Maps frp-style TOML keys to xfrpc common_conf fields:
- *   serverAddr          -> server_addr
- *   serverPort          -> server_port
- *   user                -> user
- *   auth.method         -> (ignored, xfrpc uses token only)
- *   auth.token          -> auth_token
- *   transport.protocol  -> protocol
- *   transport.poolCount -> (ignored)
- *   transport.tls.*     -> tls_*
- *   transport.heartbeat.* -> heartbeat_*
- *   transport.tcpMux    -> tcp_mux
- *   log.to / log.level  -> (ignored, xfrpc uses its own logging)
- */
+static void load_toml_int_fields(void *sec, void *dst,
+                                 const struct int_field_map *map, size_t n)
+{
+	for (size_t i = 0; i < n; i++) {
+		const char *v = toml_get(sec, map[i].key);
+		if (v) {
+			*(int *)((char *)dst + map[i].offset) = atoi(v);
+		}
+	}
+}
+
 static void load_toml_common(struct toml_doc *doc)
 {
 	void *root = toml_find_array_section(doc, "", -1);
@@ -1225,89 +1199,56 @@ static void load_toml_common(struct toml_doc *doc)
 		return;
 	}
 
-	const char *v;
+	static const struct str_field_map toml_common_str_map[] = {
+		{"serverAddr", offsetof(struct common_conf, server_addr), 1},
+		{"user", offsetof(struct common_conf, user), 0},
+		{"start", offsetof(struct common_conf, start_proxies), 0},
+		{"natHoleSTUNServer", offsetof(struct common_conf, nat_hole_stun_server), 0},
+		{"auth.token", offsetof(struct common_conf, auth_token), 1},
+		{"auth.additionalScopes", offsetof(struct common_conf, auth_additional_scopes), 0},
+		{"auth.method", offsetof(struct common_conf, auth_method), 0},
+		{"auth.oidc.clientID", offsetof(struct common_conf, oidc_client_id), 0},
+		{"auth.oidc.clientSecret", offsetof(struct common_conf, oidc_client_secret), 0},
+		{"auth.oidc.audience", offsetof(struct common_conf, oidc_audience), 0},
+		{"auth.oidc.scope", offsetof(struct common_conf, oidc_scope), 0},
+		{"auth.oidc.tokenEndpointURL", offsetof(struct common_conf, oidc_token_endpoint_url), 0},
+		{"auth.oidc.trustedCaFile", offsetof(struct common_conf, oidc_trusted_ca_file), 0},
+		{"transport.protocol", offsetof(struct common_conf, protocol), 0},
+		{"transport.connectServerLocalIP", offsetof(struct common_conf, connect_server_local_ip), 0},
+		{"transport.tls.certFile", offsetof(struct common_conf, tls_cert_file), 0},
+		{"transport.tls.keyFile", offsetof(struct common_conf, tls_key_file), 0},
+		{"transport.tls.trustedCaFile", offsetof(struct common_conf, tls_trusted_ca_file), 0},
+		{"transport.tls.serverName", offsetof(struct common_conf, tls_server_name), 0},
+		{"log.to", offsetof(struct common_conf, log_to), 0},
+		{"log.level", offsetof(struct common_conf, log_level), 0},
+	};
+	static const struct int_field_map toml_common_int_map[] = {
+		{"serverPort", offsetof(struct common_conf, server_port)},
+		{"udpPacketSize", offsetof(struct common_conf, udp_packet_size)},
+		{"transport.dialServerTimeout", offsetof(struct common_conf, dial_server_timeout)},
+		{"transport.dialServerKeepalive", offsetof(struct common_conf, dial_server_keepalive)},
+		{"transport.heartbeatInterval", offsetof(struct common_conf, heartbeat_interval)},
+		{"transport.heartbeatTimeout", offsetof(struct common_conf, heartbeat_timeout)},
+		{"quicBindPort", offsetof(struct common_conf, quic_bind_port)},
+		{"log.maxDays", offsetof(struct common_conf, log_max_days)},
+	};
 
-	/* Server settings */
+	const char *v;
 	c_conf->login_fail_exit = 1; /* frp TOML default is true */
-	if ((v = toml_get(root, "serverAddr"))) {
-		SAFE_FREE(c_conf->server_addr);
-		c_conf->server_addr = strdup(v);
-		assert(c_conf->server_addr);
-	}
-	if ((v = toml_get(root, "serverPort")))
-		c_conf->server_port = atoi(v);
-	if ((v = toml_get(root, "user"))) {
-		SAFE_FREE(c_conf->user);
-		c_conf->user = strdup(v);
-	}
+	load_toml_str_fields(root, c_conf, toml_common_str_map,
+	                     sizeof(toml_common_str_map) / sizeof(toml_common_str_map[0]));
+	load_toml_int_fields(root, c_conf, toml_common_int_map,
+	                     sizeof(toml_common_int_map) / sizeof(toml_common_int_map[0]));
+
 	if ((v = toml_get(root, "loginFailExit")))
 		c_conf->login_fail_exit = is_true(v);
-	if ((v = toml_get(root, "start"))) {
-		SAFE_FREE(c_conf->start_proxies);
-		c_conf->start_proxies = strdup(v);
-	}
-	if ((v = toml_get(root, "natHoleSTUNServer"))) {
-		SAFE_FREE(c_conf->nat_hole_stun_server);
-		c_conf->nat_hole_stun_server = strdup(v);
-	}
-	if ((v = toml_get(root, "udpPacketSize")))
-		c_conf->udp_packet_size = atoi(v);
-
-	/* Auth */
-	if ((v = toml_get(root, "auth.token"))) {
-		SAFE_FREE(c_conf->auth_token);
-		c_conf->auth_token = strdup(v);
-		assert(c_conf->auth_token);
-	}
-	if ((v = toml_get(root, "auth.additionalScopes"))) {
-		SAFE_FREE(c_conf->auth_additional_scopes);
-		c_conf->auth_additional_scopes = strdup(v);
-	}
-
-	/* OIDC Auth */
-	if ((v = toml_get(root, "auth.method"))) {
-		SAFE_FREE(c_conf->auth_method);
-		c_conf->auth_method = strdup(v);
-	}
-	if ((v = toml_get(root, "auth.oidc.clientID"))) {
-		SAFE_FREE(c_conf->oidc_client_id);
-		c_conf->oidc_client_id = strdup(v);
-	}
-	if ((v = toml_get(root, "auth.oidc.clientSecret"))) {
-		SAFE_FREE(c_conf->oidc_client_secret);
-		c_conf->oidc_client_secret = strdup(v);
-	}
-	if ((v = toml_get(root, "auth.oidc.audience"))) {
-		SAFE_FREE(c_conf->oidc_audience);
-		c_conf->oidc_audience = strdup(v);
-	}
-	if ((v = toml_get(root, "auth.oidc.scope"))) {
-		SAFE_FREE(c_conf->oidc_scope);
-		c_conf->oidc_scope = strdup(v);
-	}
-	if ((v = toml_get(root, "auth.oidc.tokenEndpointURL"))) {
-		SAFE_FREE(c_conf->oidc_token_endpoint_url);
-		c_conf->oidc_token_endpoint_url = strdup(v);
-	}
-	if ((v = toml_get(root, "auth.oidc.trustedCaFile"))) {
-		SAFE_FREE(c_conf->oidc_trusted_ca_file);
-		c_conf->oidc_trusted_ca_file = strdup(v);
-	}
 	if ((v = toml_get(root, "auth.oidc.insecureSkipVerify")))
 		c_conf->oidc_insecure_skip_verify = is_true(v);
-	if ((v = toml_get(root, "auth.oidc.proxyURL"))) {
-		/* Not yet supported - log warning */
+	if (toml_get(root, "auth.oidc.proxyURL"))
 		debug(LOG_INFO, "OIDC proxyURL is not yet supported, ignoring");
-	}
 
-	/* Transport */
-	if ((v = toml_get(root, "transport.protocol"))) {
-		SAFE_FREE(c_conf->protocol);
-		c_conf->protocol = strdup(v);
-	}
 	if ((v = toml_get(root, "transport.wireProtocol"))) {
-		SAFE_FREE(c_conf->wire_protocol);
-		c_conf->wire_protocol = strdup(v);
+		dup_set_string(&c_conf->wire_protocol, v, 0);
 		if (strcmp(v, "v1") != 0 && strcmp(v, "v2") != 0) {
 			debug(LOG_ERR, "TOML: transport.wireProtocol must be v1 or v2 (got %s)", v);
 			exit(1);
@@ -1320,75 +1261,67 @@ static void load_toml_common(struct toml_doc *doc)
 		if (c_conf->pool_count < 0)
 			c_conf->pool_count = 1;
 	}
-	if ((v = toml_get(root, "transport.dialServerTimeout")))
-		c_conf->dial_server_timeout = atoi(v);
-	if ((v = toml_get(root, "transport.dialServerKeepalive")))
-		c_conf->dial_server_keepalive = atoi(v);
-	if ((v = toml_get(root, "transport.connectServerLocalIP"))) {
-		SAFE_FREE(c_conf->connect_server_local_ip);
-		c_conf->connect_server_local_ip = strdup(v);
-	}
 	if ((v = toml_get(root, "transport.proxyURL"))) {
-		SAFE_FREE(c_conf->proxy_url);
-		c_conf->proxy_url = strdup(v);
+		dup_set_string(&c_conf->proxy_url, v, 0);
 		debug(LOG_WARNING, "transport.proxyURL (%s) is not yet supported for dialing frps, ignoring", v);
 	} else if (getenv("http_proxy") && *getenv("http_proxy")) {
-		SAFE_FREE(c_conf->proxy_url);
-		c_conf->proxy_url = strdup(getenv("http_proxy"));
+		dup_set_string(&c_conf->proxy_url, getenv("http_proxy"), 0);
 	}
-	if ((v = toml_get(root, "transport.heartbeatInterval")))
-		c_conf->heartbeat_interval = atoi(v);
-	if ((v = toml_get(root, "transport.heartbeatTimeout")))
-		c_conf->heartbeat_timeout = atoi(v);
-
-	/* TLS */
 	if ((v = toml_get(root, "transport.tls.enable")))
 		c_conf->tls_enable = is_true(v);
 	if ((v = toml_get(root, "transport.tls.disableCustomTLSFirstByte")))
 		c_conf->tls_disable_custom_first_byte = is_true(v);
-	if ((v = toml_get(root, "transport.tls.certFile"))) {
-		SAFE_FREE(c_conf->tls_cert_file);
-		c_conf->tls_cert_file = strdup(v);
-	}
-	if ((v = toml_get(root, "transport.tls.keyFile"))) {
-		SAFE_FREE(c_conf->tls_key_file);
-		c_conf->tls_key_file = strdup(v);
-	}
-	if ((v = toml_get(root, "transport.tls.trustedCaFile"))) {
-		SAFE_FREE(c_conf->tls_trusted_ca_file);
-		c_conf->tls_trusted_ca_file = strdup(v);
-	}
-	if ((v = toml_get(root, "transport.tls.serverName"))) {
-		SAFE_FREE(c_conf->tls_server_name);
-		c_conf->tls_server_name = strdup(v);
-	}
-
-	/* QUIC */
-	if ((v = toml_get(root, "quicBindPort")))
-		c_conf->quic_bind_port = atoi(v);
-
-	/* Logging */
-	if ((v = toml_get(root, "log.to"))) {
-		SAFE_FREE(c_conf->log_to);
-		c_conf->log_to = strdup(v);
-	}
-	if ((v = toml_get(root, "log.level"))) {
-		SAFE_FREE(c_conf->log_level);
-		c_conf->log_level = strdup(v);
-	}
-	if ((v = toml_get(root, "log.maxDays")))
-		c_conf->log_max_days = atoi(v);
 	apply_log_config();
 }
 
-/**
- * @brief Load proxy services from a parsed TOML document
- *
- * Maps [[proxies]] entries to proxy_service structures.
- * frp TOML key names are mapped to xfrpc INI-style field names.
- */
 static void load_toml_proxies(struct toml_doc *doc)
 {
+	static const struct str_field_map toml_ps_str_map[] = {
+		{"type", offsetof(struct proxy_service, proxy_type), 1},
+		{"localIP", offsetof(struct proxy_service, local_ip), 1},
+		{"bindAddr", offsetof(struct proxy_service, bind_addr), 1},
+		{"transport.bandwidthLimitMode", offsetof(struct proxy_service, bandwidth_limit_mode), 1},
+		{"transport.proxyProtocolVersion", offsetof(struct proxy_service, proxy_protocol_version), 1},
+		{"customDomains", offsetof(struct proxy_service, custom_domains), 1},
+		{"subdomain", offsetof(struct proxy_service, subdomain), 1},
+		{"locations", offsetof(struct proxy_service, locations), 1},
+		{"hostHeaderRewrite", offsetof(struct proxy_service, host_header_rewrite), 1},
+		{"httpUser", offsetof(struct proxy_service, http_user), 1},
+		{"httpPassword", offsetof(struct proxy_service, http_pwd), 1},
+		{"loadBalancer.group", offsetof(struct proxy_service, group), 1},
+		{"loadBalancer.groupKey", offsetof(struct proxy_service, group_key), 1},
+		{"plugin.type", offsetof(struct proxy_service, plugin), 1},
+		{"plugin.unixPath", offsetof(struct proxy_service, plugin_unix_path), 1},
+		{"plugin.crtPath", offsetof(struct proxy_service, plugin_crt_path), 1},
+		{"plugin.keyPath", offsetof(struct proxy_service, plugin_key_path), 1},
+		{"plugin.hostHeaderRewrite", offsetof(struct proxy_service, plugin_host_header_rewrite), 1},
+		{"plugin.stripPrefix", offsetof(struct proxy_service, plugin_strip_prefix), 1},
+		{"plugin.localPath", offsetof(struct proxy_service, s_root_dir), 1},
+		{"multiplexer", offsetof(struct proxy_service, multiplexer), 1},
+		{"routeByHTTPUser", offsetof(struct proxy_service, route_by_http_user), 1},
+		{"secretKey", offsetof(struct proxy_service, sk), 1},
+		{"allowUsers", offsetof(struct proxy_service, allow_users), 1},
+		{"healthCheck.type", offsetof(struct proxy_service, health_check_type), 1},
+		{"healthCheck.path", offsetof(struct proxy_service, health_check_url), 1},
+	};
+	static const struct int_field_map toml_ps_int_map[] = {
+		{"localPort", offsetof(struct proxy_service, local_port)},
+		{"remotePort", offsetof(struct proxy_service, remote_port)},
+		{"healthCheck.intervalSeconds", offsetof(struct proxy_service, health_check_interval)},
+		{"healthCheck.timeoutSeconds", offsetof(struct proxy_service, health_check_timeout)},
+		{"healthCheck.maxFailed", offsetof(struct proxy_service, health_check_max_failed)},
+	};
+	static const struct {
+		const char *table_key;
+		size_t offset;
+	} toml_ps_table_map[] = {
+		{"metadatas", offsetof(struct proxy_service, metadatas)},
+		{"annotations", offsetof(struct proxy_service, annotations)},
+		{"requestHeaders.set", offsetof(struct proxy_service, request_headers)},
+		{"responseHeaders.set", offsetof(struct proxy_service, response_headers)},
+		{"plugin.requestHeaders.set", offsetof(struct proxy_service, plugin_request_headers)},
+	};
+
 	int count = toml_count_array_sections(doc, "proxies");
 
 	for (int i = 0; i < count; i++) {
@@ -1409,24 +1342,19 @@ static void load_toml_proxies(struct toml_doc *doc)
 		}
 
 		const char *v;
+		load_toml_str_fields(sec, ps, toml_ps_str_map,
+		                     sizeof(toml_ps_str_map) / sizeof(toml_ps_str_map[0]));
+		load_toml_int_fields(sec, ps, toml_ps_int_map,
+		                     sizeof(toml_ps_int_map) / sizeof(toml_ps_int_map[0]));
 
-		/* Basic fields */
-		if ((v = toml_get(sec, "type")))
-			ps_set_string(&ps->proxy_type, v);
-		if ((v = toml_get(sec, "localIP")))
-			ps_set_string(&ps->local_ip, v);
-		if ((v = toml_get(sec, "bindAddr")))
-			ps_set_string(&ps->bind_addr, v);
-		if ((v = toml_get(sec, "localPort")))
-			ps->local_port = atoi(v);
-		if ((v = toml_get(sec, "remotePort")))
-			ps->remote_port = atoi(v);
+		for (size_t t = 0; t < sizeof(toml_ps_table_map) / sizeof(toml_ps_table_map[0]); t++) {
+			const char *pairs = xfrpc_toml_get_table_pairs(sec, toml_ps_table_map[t].table_key);
+			if (pairs)
+				dup_set_string((char **)((char *)ps + toml_ps_table_map[t].offset), pairs, 1);
+		}
 
-		/* Service type (xdpi classification) */
 		if ((v = toml_get(sec, "serviceType")))
 			ps->service_type = convert_service_type(v);
-
-		/* Time-based proxy management (xfrpc unique) */
 		if ((v = toml_get(sec, "startTime"))) {
 			int hour = atoi(v);
 			if (hour >= 0 && hour <= 23) ps->start_time = hour;
@@ -1435,116 +1363,27 @@ static void load_toml_proxies(struct toml_doc *doc)
 			int hour = atoi(v);
 			if (hour >= 0 && hour <= 23) ps->end_time = hour;
 		}
-
-		/* Transport options */
 		if ((v = toml_get(sec, "transport.useEncryption")))
 			ps->use_encryption = is_true(v);
 		if ((v = toml_get(sec, "transport.useCompression")))
 			ps->use_compression = is_true(v);
 		if ((v = toml_get(sec, "transport.bandwidthLimit"))) {
-			ps_set_string(&ps->bandwidth_limit, v);
+			dup_set_string(&ps->bandwidth_limit, v, 1);
 			ps->bandwidth_limit_bps = parse_bandwidth_limit(v);
-		}
-		if ((v = toml_get(sec, "transport.bandwidthLimitMode")))
-			ps_set_string(&ps->bandwidth_limit_mode, v);
-		if ((v = toml_get(sec, "transport.proxyProtocolVersion")))
-			ps_set_string(&ps->proxy_protocol_version, v);
-
-		/* Metadatas & Annotations */
-		{
-			const char *meta_pairs = xfrpc_toml_get_table_pairs(sec, "metadatas");
-			if (meta_pairs) ps_set_string(&ps->metadatas, meta_pairs);
-			const char *ann_pairs = xfrpc_toml_get_table_pairs(sec, "annotations");
-			if (ann_pairs) ps_set_string(&ps->annotations, ann_pairs);
 		}
 		if ((v = toml_get(sec, "natTraversal.disableAssistedAddrs")))
 			ps->disable_assisted_addrs = is_true(v);
 
-		/* HTTP/HTTPS */
-		if ((v = toml_get(sec, "customDomains")))
-			ps_set_string(&ps->custom_domains, v);
-		if ((v = toml_get(sec, "subdomain")))
-			ps_set_string(&ps->subdomain, v);
-		if ((v = toml_get(sec, "locations")))
-			ps_set_string(&ps->locations, v);
-		if ((v = toml_get(sec, "hostHeaderRewrite")))
-			ps_set_string(&ps->host_header_rewrite, v);
-		if ((v = toml_get(sec, "httpUser")))
-			ps_set_string(&ps->http_user, v);
-		if ((v = toml_get(sec, "httpPassword")))
-			ps_set_string(&ps->http_pwd, v);
-
-		/* HTTP Headers (requestHeaders.set.*, responseHeaders.set.*) */
-		{
-			const char *rh_pairs = xfrpc_toml_get_table_pairs(sec, "requestHeaders.set");
-			if (rh_pairs) ps_set_string(&ps->request_headers, rh_pairs);
-			const char *rrh_pairs = xfrpc_toml_get_table_pairs(sec, "responseHeaders.set");
-			if (rrh_pairs) ps_set_string(&ps->response_headers, rrh_pairs);
-		}
-
-		/* Load balancing */
-		if ((v = toml_get(sec, "loadBalancer.group")))
-			ps_set_string(&ps->group, v);
-		if ((v = toml_get(sec, "loadBalancer.groupKey")))
-			ps_set_string(&ps->group_key, v);
-
-		/* Plugin */
-		if ((v = toml_get(sec, "plugin.type")))
-			ps_set_string(&ps->plugin, v);
-		if ((v = toml_get(sec, "plugin.httpUser")))
-			ps_set_string(&ps->plugin_user, v);
-		else if ((v = toml_get(sec, "plugin.username")))
-			ps_set_string(&ps->plugin_user, v);
-		if ((v = toml_get(sec, "plugin.httpPassword")))
-			ps_set_string(&ps->plugin_pwd, v);
-		else if ((v = toml_get(sec, "plugin.password")))
-			ps_set_string(&ps->plugin_pwd, v);
-		if ((v = toml_get(sec, "plugin.unixPath")))
-			ps_set_string(&ps->plugin_unix_path, v);
-		if ((v = toml_get(sec, "plugin.crtPath")))
-			ps_set_string(&ps->plugin_crt_path, v);
-		if ((v = toml_get(sec, "plugin.keyPath")))
-			ps_set_string(&ps->plugin_key_path, v);
-		if ((v = toml_get(sec, "plugin.hostHeaderRewrite")))
-			ps_set_string(&ps->plugin_host_header_rewrite, v);
-		if ((v = toml_get(sec, "plugin.stripPrefix")))
-			ps_set_string(&ps->plugin_strip_prefix, v);
+		if ((v = toml_get(sec, "plugin.httpUser")) || (v = toml_get(sec, "plugin.username")))
+			dup_set_string(&ps->plugin_user, v, 1);
+		if ((v = toml_get(sec, "plugin.httpPassword")) || (v = toml_get(sec, "plugin.password")))
+			dup_set_string(&ps->plugin_pwd, v, 1);
 		if ((v = toml_get(sec, "plugin.localAddr"))) {
-			ps_set_string(&ps->plugin_local_addr, v);
+			dup_set_string(&ps->plugin_local_addr, v, 1);
 			if (parse_local_addr(v, &ps->local_ip, &ps->local_port) < 0) {
 				debug(LOG_ERR, "Proxy [%s] error: Invalid plugin.localAddr [%s]", name, v);
 			}
 		}
-		if ((v = toml_get(sec, "plugin.localPath")))
-			ps_set_string(&ps->s_root_dir, v);
-		{
-			const char *prh_pairs = xfrpc_toml_get_table_pairs(sec, "plugin.requestHeaders.set");
-			if (prh_pairs) ps_set_string(&ps->plugin_request_headers, prh_pairs);
-		}
-
-		/* TCPMux */
-		if ((v = toml_get(sec, "multiplexer")))
-			ps_set_string(&ps->multiplexer, v);
-		if ((v = toml_get(sec, "routeByHTTPUser")))
-			ps_set_string(&ps->route_by_http_user, v);
-
-		/* STCP/XTCP/SUDP */
-		if ((v = toml_get(sec, "secretKey")))
-			ps_set_string(&ps->sk, v);
-		if ((v = toml_get(sec, "allowUsers")))
-			ps_set_string(&ps->allow_users, v);
-
-		/* Health check */
-		if ((v = toml_get(sec, "healthCheck.type")))
-			ps_set_string(&ps->health_check_type, v);
-		if ((v = toml_get(sec, "healthCheck.path")))
-			ps_set_string(&ps->health_check_url, v);
-		if ((v = toml_get(sec, "healthCheck.intervalSeconds")))
-			ps->health_check_interval = atoi(v);
-		if ((v = toml_get(sec, "healthCheck.timeoutSeconds")))
-			ps->health_check_timeout = atoi(v);
-		if ((v = toml_get(sec, "healthCheck.maxFailed")))
-			ps->health_check_max_failed = atoi(v);
 
 		/* Enabled flag (frp uses 'enabled' to disable proxies) */
 		if ((v = toml_get(sec, "enabled")) && !is_true(v)) {
@@ -1606,23 +1445,23 @@ static void load_toml_visitors(struct toml_doc *doc)
 			continue;
 		}
 
-		/* Map TOML visitor fields to INI-style key names */
-		if ((v = toml_get(sec, "type")))
-			parse_visitor_section(sect_name, "type", v);
-		if ((v = toml_get(sec, "serverName")))
-			parse_visitor_section(sect_name, "server_name", v);
-		if ((v = toml_get(sec, "secretKey")))
-			parse_visitor_section(sect_name, "secret_key", v);
-		if ((v = toml_get(sec, "bindAddr")))
-			parse_visitor_section(sect_name, "bind_addr", v);
-		if ((v = toml_get(sec, "bindPort")))
-			parse_visitor_section(sect_name, "bind_port", v);
-		if ((v = toml_get(sec, "transport.useEncryption")))
-			parse_visitor_section(sect_name, "use_encryption", v);
-		if ((v = toml_get(sec, "transport.useCompression")))
-			parse_visitor_section(sect_name, "use_compression", v);
-		if ((v = toml_get(sec, "fallbackTo")))
-			parse_visitor_section(sect_name, "fallback_to", v);
+		static const struct {
+			const char *toml_key;
+			const char *ini_key;
+		} visitor_fields[] = {
+			{"type", "type"},
+			{"serverName", "server_name"},
+			{"secretKey", "secret_key"},
+			{"bindAddr", "bind_addr"},
+			{"bindPort", "bind_port"},
+			{"transport.useEncryption", "use_encryption"},
+			{"transport.useCompression", "use_compression"},
+			{"fallbackTo", "fallback_to"},
+		};
+		for (size_t k = 0; k < sizeof(visitor_fields) / sizeof(visitor_fields[0]); k++) {
+			if ((v = toml_get(sec, visitor_fields[k].toml_key)))
+				parse_visitor_section(sect_name, visitor_fields[k].ini_key, v);
+		}
 
 		debug(LOG_DEBUG, "TOML: loaded visitor [%s] type=%s", name, vtype);
 	}
@@ -1685,12 +1524,7 @@ static void load_toml_config(const char *confile)
 	load_toml_common(doc);
 
 	/* QUIC protocol already provides stream multiplexing */
-	if (c_conf->protocol && strcmp(c_conf->protocol, "quic") == 0) {
-		if (c_conf->tcp_mux) {
-			debug(LOG_INFO, "QUIC protocol: disabling tcp_mux (QUIC provides native mux)");
-			c_conf->tcp_mux = 0;
-		}
-	}
+	disable_tcp_mux_for_quic();
 	/* WSS protocol always enables TLS without custom 0x17 first byte */
 	if (c_conf->protocol && strcmp(c_conf->protocol, "wss") == 0) {
 		c_conf->tls_enable = 1;
@@ -1716,10 +1550,7 @@ static void load_toml_config(const char *confile)
 			char *copy = strdup(inc_list);
 			char *saveptr = NULL;
 			for (char *pat = strtok_r(copy, ",", &saveptr); pat; pat = strtok_r(NULL, ",", &saveptr)) {
-				while (*pat == ' ' || *pat == '\t') pat++;
-				size_t plen = strlen(pat);
-				while (plen > 0 && (pat[plen - 1] == ' ' || pat[plen - 1] == '\t'))
-					pat[--plen] = '\0';
+				pat = trim_ws_inplace(pat);
 				if (!*pat) continue;
 				char full_pat[1024];
 				if (pat[0] == '/') {
@@ -1793,12 +1624,7 @@ void load_config(const char *confile) {
 
 	/* QUIC protocol already provides stream multiplexing, so tcp_mux
 	 * is not needed and would cause protocol mismatch with frps. */
-	if (c_conf->protocol && strcmp(c_conf->protocol, "quic") == 0) {
-		if (c_conf->tcp_mux) {
-			debug(LOG_INFO, "QUIC protocol: disabling tcp_mux (QUIC provides native mux)");
-			c_conf->tcp_mux = 0;
-		}
-	}
+	disable_tcp_mux_for_quic();
 
 	dump_common_conf();
 

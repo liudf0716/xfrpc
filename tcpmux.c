@@ -1123,6 +1123,15 @@ int handle_tcp_mux_stream(struct tcp_mux_header *tmux_hdr,
 /**
  * @brief Writes data from an evbuffer to a TCP multiplexing stream with flow control.
  */
+uint32_t tmux_calc_send_len(size_t available, uint32_t send_window) {
+    size_t capped = available;
+    if (capped > (size_t)send_window)
+        capped = (size_t)send_window;
+    if (capped > (size_t)DEFAULT_MAX_FRAME_SIZE)
+        capped = (size_t)DEFAULT_MAX_FRAME_SIZE;
+    return (uint32_t)capped;
+}
+
 int tmux_stream_write(struct bufferevent *bev,
                                     struct evbuffer *src,
                                     struct tmux_stream *stream) {
@@ -1158,9 +1167,7 @@ int tmux_stream_write(struct bufferevent *bev,
         return -2;
     }
 
-    uint32_t to_send = (uint32_t)available;
-    if (to_send > stream->send_window) to_send = stream->send_window;
-    if (to_send > DEFAULT_MAX_FRAME_SIZE) to_send = DEFAULT_MAX_FRAME_SIZE;
+    uint32_t to_send = tmux_calc_send_len(available, stream->send_window);
 
     if (to_send == 0) {
         return 0;
@@ -1194,9 +1201,17 @@ int tmux_stream_write(struct bufferevent *bev,
  * Handles the closure of a TCP multiplexing stream.
  */
 int tmux_stream_close(struct bufferevent *bout, struct tmux_stream *stream) {
+    if (!stream) {
+        return 0;
+    }
+
     uint8_t should_close = 0;
 
     switch (stream->state) {
+        case INIT:
+            should_close = 1;
+            stream->state = CLOSED;
+            break;
         case SYN_SEND:
         case SYN_RECEIVED:
         case ESTABLISHED:

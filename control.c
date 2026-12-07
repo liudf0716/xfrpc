@@ -988,13 +988,20 @@ static void handle_type_req_work_conn(void *ctx)
  *
  * @note This function is for internal use within the control module
  */
-static void handle_type_new_proxy_resp(struct msg_hdr *msg)
+static char *msg_data_to_json(const struct msg_hdr *msg)
 {
 	int data_len = (int)msg_hton(msg->length);
-	char *json_str = malloc(data_len + 1);
-	if (!json_str) return;
-	memcpy(json_str, msg->data, data_len);
+	char *json_str = malloc((size_t)data_len + 1);
+	if (!json_str) return NULL;
+	memcpy(json_str, msg->data, (size_t)data_len);
 	json_str[data_len] = '\0';
+	return json_str;
+}
+
+static void handle_type_new_proxy_resp(struct msg_hdr *msg)
+{
+	char *json_str = msg_data_to_json(msg);
+	if (!json_str) return;
 
 	struct new_proxy_response *npr = new_proxy_resp_unmarshal(json_str);
 	free(json_str);
@@ -1047,23 +1054,65 @@ static int is_service_available(struct proxy_service *ps)
  * This function processes messages of type 'start work connection'
  * received from the frp server.
  */
+static void build_pp_v2_header(struct proxy_client *client,
+                               const struct start_work_conn_resp *sr)
+{
+	static const uint8_t sig[12] = {
+		0x0d, 0x0a, 0x0d, 0x0a, 0x00, 0x0d, 0x0a, 0x51, 0x55, 0x49, 0x54, 0x0a
+	};
+	struct in_addr src4, dst4;
+	struct in6_addr src6, dst6;
+	int is_v6 = 0;
+	const void *saddr = NULL, *daddr = NULL;
+	size_t alen = 0;
+
+	if (inet_pton(AF_INET, sr->src_addr, &src4) == 1 &&
+	    inet_pton(AF_INET, sr->dst_addr, &dst4) == 1) {
+		saddr = &src4.s_addr;
+		daddr = &dst4.s_addr;
+		alen = 4;
+	} else if (inet_pton(AF_INET6, sr->src_addr, &src6) == 1 &&
+	           inet_pton(AF_INET6, sr->dst_addr, &dst6) == 1) {
+		is_v6 = 1;
+		saddr = &src6;
+		daddr = &dst6;
+		alen = 16;
+	} else {
+		return;
+	}
+
+	size_t total = 16 + 2 * alen + 4;
+	uint8_t *buf = malloc(total);
+	if (!buf)
+		return;
+	memcpy(buf, sig, 12);
+	buf[12] = 0x21; /* v2 | PROXY */
+	buf[13] = is_v6 ? 0x21 : 0x11; /* AF_INET(6) | STREAM */
+	buf[14] = 0x00;
+	buf[15] = (uint8_t)(2 * alen + 4);
+	memcpy(buf + 16, saddr, alen);
+	memcpy(buf + 16 + alen, daddr, alen);
+	uint16_t sp = htons(sr->src_port);
+	uint16_t dp = htons(sr->dst_port);
+	memcpy(buf + 16 + 2 * alen, &sp, 2);
+	memcpy(buf + 16 + 2 * alen + 2, &dp, 2);
+	client->pp_header = buf;
+	client->pp_header_len = total;
+}
+
 static void handle_type_start_work_conn(struct msg_hdr *msg, int len, void *ctx)
 {
     debug(LOG_DEBUG, "[START_WORK_CONN] Received TypeStartWorkConn, data_len=%llu",
           (unsigned long long)msg_hton(msg->length));
 
-int data_len = (int)msg_hton(msg->length);
-	debug(LOG_DEBUG, "[START_WORK_CONN] Raw data: %.*s",
-          data_len, msg->data);
+    int data_len = (int)msg_hton(msg->length);
+    debug(LOG_DEBUG, "[START_WORK_CONN] Raw data: %.*s", data_len, msg->data);
 
-	/* null-terminate before passing to json_tokener_parse (same fix as login) */
-	char *json_str = malloc(data_len + 1);
-	if (!json_str) return;
-	memcpy(json_str, msg->data, data_len);
-	json_str[data_len] = '\0';
+    char *json_str = msg_data_to_json(msg);
+    if (!json_str) return;
 
-	struct start_work_conn_resp *sr = start_work_conn_resp_unmarshal(json_str);
-	free(json_str);
+    struct start_work_conn_resp *sr = start_work_conn_resp_unmarshal(json_str);
+    free(json_str);
     if (!sr) {
         debug(LOG_ERR, "Failed to unmarshal TypeStartWorkConn");
         return;
@@ -1110,48 +1159,7 @@ int data_len = (int)msg_hton(msg->length);
                 }
             }
         } else if (strcmp(ps->proxy_protocol_version, "v2") == 0) {
-            static const uint8_t sig[12] = {
-                0x0d, 0x0a, 0x0d, 0x0a, 0x00, 0x0d, 0x0a, 0x51, 0x55, 0x49, 0x54, 0x0a
-            };
-            struct in_addr src4, dst4;
-            struct in6_addr src6, dst6;
-            if (inet_pton(AF_INET, sr->src_addr, &src4) == 1 &&
-                inet_pton(AF_INET, sr->dst_addr, &dst4) == 1) {
-                uint8_t *buf = malloc(28);
-                if (buf) {
-                    memcpy(buf, sig, 12);
-                    buf[12] = 0x21; /* v2 | PROXY */
-                    buf[13] = 0x11; /* AF_INET | STREAM */
-                    buf[14] = 0x00;
-                    buf[15] = 12;
-                    memcpy(buf + 16, &src4.s_addr, 4);
-                    memcpy(buf + 20, &dst4.s_addr, 4);
-                    uint16_t sp = htons(sr->src_port);
-                    uint16_t dp = htons(sr->dst_port);
-                    memcpy(buf + 24, &sp, 2);
-                    memcpy(buf + 26, &dp, 2);
-                    client->pp_header = buf;
-                    client->pp_header_len = 28;
-                }
-            } else if (inet_pton(AF_INET6, sr->src_addr, &src6) == 1 &&
-                       inet_pton(AF_INET6, sr->dst_addr, &dst6) == 1) {
-                uint8_t *buf = malloc(52);
-                if (buf) {
-                    memcpy(buf, sig, 12);
-                    buf[12] = 0x21; /* v2 | PROXY */
-                    buf[13] = 0x21; /* AF_INET6 | STREAM */
-                    buf[14] = 0x00;
-                    buf[15] = 36;
-                    memcpy(buf + 16, &src6, 16);
-                    memcpy(buf + 32, &dst6, 16);
-                    uint16_t sp = htons(sr->src_port);
-                    uint16_t dp = htons(sr->dst_port);
-                    memcpy(buf + 48, &sp, 2);
-                    memcpy(buf + 50, &dp, 2);
-                    client->pp_header = buf;
-                    client->pp_header_len = 52;
-                }
-            }
+            build_pp_v2_header(client, sr);
         }
     }
 
@@ -1240,11 +1248,8 @@ int data_len = (int)msg_hton(msg->length);
  */
 void handle_type_udp_packet(struct msg_hdr *msg, void *ctx)
 {
-	int data_len = (int)msg_hton(msg->length);
-	char *json_str = malloc(data_len + 1);
+	char *json_str = msg_data_to_json(msg);
 	if (!json_str) return;
-	memcpy(json_str, msg->data, data_len);
-	json_str[data_len] = '\0';
 
 	struct udp_packet *udp = udp_packet_unmarshal(json_str);
 	free(json_str);
@@ -1268,23 +1273,6 @@ void handle_type_udp_packet(struct msg_hdr *msg, void *ctx)
 
 	handle_udp_packet(udp, client);
 	udp_packet_free(udp); /* deep-free: releases content, laddr, raddr */
-}
-
-/**
- * @brief Creates a null-terminated copy of msg->data for JSON parsing.
- *
- * msg->data points into an evbuffer (or decrypted buffer) and is NOT
- * null-terminated.  json_tokener_parse requires a C string.
- * The caller must free() the returned pointer.
- */
-static char *msg_data_to_json(const struct msg_hdr *msg)
-{
-	int data_len = (int)msg_hton(msg->length);
-	char *json_str = malloc(data_len + 1);
-	if (!json_str) return NULL;
-	memcpy(json_str, msg->data, data_len);
-	json_str[data_len] = '\0';
-	return json_str;
 }
 
 /**
@@ -1418,14 +1406,11 @@ static int process_login_response(const struct msg_hdr *mhdr, int len) {
 		return 0;
 	}
 
-	size_t data_len = (size_t)raw_len;
-	char *json_str = malloc(data_len + 1);
+	char *json_str = msg_data_to_json(mhdr);
 	if (!json_str) {
 		debug(LOG_ERR, "Failed to allocate login response buffer");
 		return 0;
 	}
-	memcpy(json_str, mhdr->data, data_len);
-	json_str[data_len] = '\0';
 
 	struct login_resp *lres = login_resp_unmarshal(json_str);
 	free(json_str);
@@ -1945,6 +1930,21 @@ static void handle_tcp_mux(struct bufferevent *bev, int len, void *ctx)
  * @details This function processes data received on a non-multiplexed connection.
  *          It is called when data is available to be read from the bufferevent.
  */
+static int compute_login_drain_len(const uint8_t *buf, int len)
+{
+	if (!is_login && len > (int)sizeof(struct msg_hdr)) {
+		const struct msg_hdr *mhdr = (const struct msg_hdr *)buf;
+		if (mhdr->type == TypeLoginResp) {
+			int msg_data_len = (int)msg_hton(mhdr->length);
+			int login_total = msg_data_len + (int)sizeof(struct msg_hdr);
+			if (login_total > 0 && login_total <= len) {
+				return login_total;
+			}
+		}
+	}
+	return len;
+}
+
 static void handle_non_mux(struct bufferevent *bev, struct evbuffer *input, int len, void *ctx)
 {
 	/* Use evbuffer_peek for zero-copy access to the input data.
@@ -1960,19 +1960,10 @@ static void handle_non_mux(struct bufferevent *bev, struct evbuffer *input, int 
 		 * wrapper.  We must only drain the LoginResp bytes so the
 		 * encrypted tail stays in the evbuffer for the next recv_cb,
 		 * where it will be handled through handle_enc_msg. */
-		int drain_len = len;
-		if (!is_login && len > (int)sizeof(struct msg_hdr)) {
-			struct msg_hdr *mhdr = (struct msg_hdr *)iov.iov_base;
-			if (mhdr->type == TypeLoginResp) {
-				int msg_data_len = (int)msg_hton(mhdr->length);
-				int login_total = msg_data_len + (int)sizeof(struct msg_hdr);
-				if (login_total > 0 && login_total <= len) {
-					drain_len = login_total;
-					debug(LOG_DEBUG, "[NON_MUX] LoginResp: draining %d of %d bytes, "
-					      "leaving %d for encrypted channel",
-					      drain_len, len, len - drain_len);
-				}
-			}
+		int drain_len = compute_login_drain_len((const uint8_t *)iov.iov_base, len);
+		if (drain_len < len) {
+			debug(LOG_DEBUG, "[NON_MUX] LoginResp: draining %d of %d bytes, leaving %d for encrypted channel",
+			      drain_len, len, len - drain_len);
 		}
 		handle_frps_msg((uint8_t *)iov.iov_base, len, ctx);
 		evbuffer_drain(input, drain_len);
@@ -1985,18 +1976,10 @@ static void handle_non_mux(struct bufferevent *bev, struct evbuffer *input, int 
 		}
 		evbuffer_remove(input, buf, len);
 
-		int drain_len = len;
-		if (!is_login && len > (int)sizeof(struct msg_hdr)) {
-			struct msg_hdr *mhdr = (struct msg_hdr *)buf;
-			if (mhdr->type == TypeLoginResp) {
-				int msg_data_len = (int)msg_hton(mhdr->length);
-				int login_total = msg_data_len + (int)sizeof(struct msg_hdr);
-				if (login_total > 0 && login_total <= len) {
-					drain_len = login_total;
-					debug(LOG_DEBUG, "[NON_MUX] LoginResp fallback: draining %d of %d bytes",
-					      drain_len, len);
-				}
-			}
+		int drain_len = compute_login_drain_len(buf, len);
+		if (drain_len < len) {
+			debug(LOG_DEBUG, "[NON_MUX] LoginResp fallback: draining %d of %d bytes",
+			      drain_len, len);
 		}
 		handle_frps_msg(buf, len, ctx);
 
@@ -2449,6 +2432,21 @@ static int prepare_login_message(char **msg_out, int *len_out) {
  *
  * @note This function does not take any parameters and does not return a value
  */
+static int tmux_write_bytes(struct bufferevent *bout, struct tmux_stream *stream,
+                            const void *data, size_t len, const char *err_ctx)
+{
+	struct evbuffer *tmp = evbuffer_new();
+	if (!tmp)
+		return -1;
+	evbuffer_add(tmp, data, len);
+	int w = tmux_stream_write(bout, tmp, stream);
+	if (w < 0 && err_ctx)
+		debug(LOG_ERR, "%s", err_ctx);
+	bufferevent_flush(bout, EV_WRITE, BEV_FLUSH);
+	evbuffer_free(tmp);
+	return w;
+}
+
 static int v2_write_bytes(struct bufferevent *bev, struct tmux_stream *stream,
 			  const uint8_t *data, size_t len)
 {
@@ -2458,14 +2456,7 @@ static int v2_write_bytes(struct bufferevent *bev, struct tmux_stream *stream,
 	if (!bev || !data || !len)
 		return -1;
 	if (c_conf->tcp_mux && stream) {
-		struct evbuffer *tmp = evbuffer_new();
-		if (!tmp)
-			return -1;
-		evbuffer_add(tmp, data, len);
-		int w = tmux_stream_write(bev, tmp, stream);
-		evbuffer_free(tmp);
-		bufferevent_flush(bev, EV_WRITE, BEV_FLUSH);
-		return w < 0 ? -1 : 0;
+		return tmux_write_bytes(bev, stream, data, len, NULL) < 0 ? -1 : 0;
 	}
 	if (bufferevent_write(bev, data, len) < 0)
 		return -1;
@@ -2669,15 +2660,8 @@ void send_msg_frp_server(struct bufferevent *bev,
 	// Send message based on mux configuration
 	struct common_conf *c_conf = get_common_config();
 	if (c_conf->tcp_mux) {
-		struct evbuffer *tmp = evbuffer_new();
-		if (tmp) {
-			evbuffer_add(tmp, (uint8_t *)req_msg, total_len);
-			if (tmux_stream_write(bout, tmp, stream) < 0) {
-				debug(LOG_ERR, "Failed to write message through TCP mux");
-			}
-			bufferevent_flush(bout, EV_WRITE, BEV_FLUSH);
-			evbuffer_free(tmp);
-		}
+		tmux_write_bytes(bout, stream, req_msg, total_len,
+		                 "Failed to write message through TCP mux");
 	} else {
 		/* For QUIC work streams the bev is backed by a socketpair whose
 		 * read end is serviced by the QUIC transport event callback.
@@ -2722,23 +2706,15 @@ static int prepare_encrypted_message(const enum msg_type type,
 								   uint8_t **enc_msg_out,
 								   size_t *enc_len_out)
 {
-	// Validate inputs
-	if (!msg || !enc_msg_out || !enc_len_out) {
+	if (!enc_msg_out || !enc_len_out) {
 		debug(LOG_ERR, "Invalid input parameters");
 		return -1;
 	}
 
-	// Prepare message header and content
-	size_t total_len = msg_len + sizeof(struct msg_hdr);
-	struct msg_hdr *req_msg = calloc(total_len, 1);
-	if (!req_msg) {
-		debug(LOG_ERR, "Failed to allocate memory for message");
+	struct msg_hdr *req_msg = NULL;
+	size_t total_len = 0;
+	if (prepare_message(type, msg, msg_len, &req_msg, &total_len) != 0)
 		return -1;
-	}
-
-	req_msg->type = type;
-	req_msg->length = msg_hton((uint64_t)msg_len);
-	memcpy(req_msg->data, msg, msg_len);
 
 	// Encrypt message
 	uint8_t *enc_msg = NULL;
@@ -2756,18 +2732,6 @@ static int prepare_encrypted_message(const enum msg_type type,
 	return 0;
 }
 
-/**
- * @brief Initializes the encoder for stream processing.
- * 
- * This function sets up the encoder for handling data stream encoding
- * within the tmux stream context using a buffered event.
- * 
- * @param bout The buffered event output used for encoding.
- * @param stream Pointer to the tmux stream structure to be initialized.
- * 
- * @return Returns an integer indicating the success (0) or failure (non-zero)
- *         of the encoder initialization.
- */
 static int initialize_encoder(struct bufferevent *bout, struct tmux_stream *stream)
 {
 	struct frp_coder *coder = init_main_encoder();
@@ -2778,19 +2742,9 @@ static int initialize_encoder(struct bufferevent *bout, struct tmux_stream *stre
 
 	struct common_conf *c_conf = get_common_config();
 	if (c_conf->tcp_mux) {
-		struct evbuffer *tmp = evbuffer_new();
-		if (tmp) {
-			evbuffer_add(tmp, coder->iv, 16);
-			if (tmux_stream_write(bout, tmp, stream) < 0) {
-				debug(LOG_ERR, "Failed to write IV through TCP mux");
-				evbuffer_free(tmp);
-				return -1;
-			}
-			bufferevent_flush(bout, EV_WRITE, BEV_FLUSH);
-			evbuffer_free(tmp);
-		}
-	} else {
-		/* IV will be sent together with encrypted data in send_enc_msg_frp_server */
+		if (tmux_write_bytes(bout, stream, coder->iv, 16,
+		                     "Failed to write IV through TCP mux") < 0)
+			return -1;
 	}
 	return 0;
 }
@@ -2849,15 +2803,8 @@ void send_enc_msg_frp_server(struct bufferevent *bev,
 	// Send encrypted message
 	struct common_conf *c_conf = get_common_config();
 	if (c_conf->tcp_mux) {
-		struct evbuffer *tmp = evbuffer_new();
-		if (tmp) {
-			evbuffer_add(tmp, enc_msg, enc_len);
-			if (tmux_stream_write(bout, tmp, stream) < 0) {
-				debug(LOG_ERR, "Failed to write encrypted message through TCP mux");
-			}
-			bufferevent_flush(bout, EV_WRITE, BEV_FLUSH);
-			evbuffer_free(tmp);
-		}
+		tmux_write_bytes(bout, stream, enc_msg, enc_len,
+		                 "Failed to write encrypted message through TCP mux");
 	} else {
 		/* Write IV (first message only) + encrypted data atomically via bufferevent.
 		 * The frps golib Reader only reads the IV once — sending it with every message
@@ -2936,63 +2883,20 @@ void start_login_frp_server(struct event_base *base)
 }
 
 /**
- * @brief Logs an error message related to a proxy
- *
- * @param msg The error message to be logged
- * @param proxy_name The name of the proxy where the error occurred
- */
-static void log_proxy_error(const char *msg, const char *proxy_name) {
-	debug(LOG_ERR, "%s%s%s", msg, 
-		  proxy_name ? ": " : "", 
-		  proxy_name ? proxy_name : "");
-}
-
-/**
- * Marshals a proxy service structure into a string message format.
- * 
- * @param ps The proxy service structure to be marshaled
- * @param msg_out Pointer to a char pointer where the resulting message will be stored
- * @return Integer value indicating success (0) or failure (non-zero)
- * 
- * This function takes a proxy service structure and converts it into a string format
- * suitable for transmission or storage. The resulting message is dynamically allocated
- * and stored in the location pointed to by msg_out. The caller is responsible for
- * freeing the allocated memory.
- */
-static int marshal_proxy_service(struct proxy_service *ps, char **msg_out) {
-	if (!ps || !msg_out) {
-		log_proxy_error("Invalid proxy service or output buffer", NULL);
-		return -1;
-	}
-
-	int len = new_proxy_service_marshal(ps, msg_out);
-	if (len <= 0 || !*msg_out) {
-		log_proxy_error("Failed to marshal proxy service", ps->proxy_name);
-		return -1;
-	}
-
-	return len;
-}
-
-/**
  * @brief Sends a new proxy service configuration to the frpc server
- *
- * @param ps Pointer to the proxy service structure containing configuration details
- *           to be sent to the frpc server
- *
- * This function is responsible for sending newly created or updated proxy service
- * configurations to the frpc server. The proxy service structure contains all
- * necessary parameters and settings for the proxy configuration.
  */
 void send_new_proxy(struct proxy_service *ps) {
 	if (!ps) {
-		log_proxy_error("Invalid proxy service", NULL);
+		debug(LOG_ERR, "Invalid proxy service");
 		return;
 	}
 
 	char *new_proxy_msg = NULL;
-	int msg_len = marshal_proxy_service(ps, &new_proxy_msg);
-	if (msg_len < 0) {
+	int msg_len = new_proxy_service_marshal(ps, &new_proxy_msg);
+	if (msg_len <= 0 || !new_proxy_msg) {
+		debug(LOG_ERR, "Failed to marshal proxy service%s%s",
+		      ps->proxy_name ? ": " : "",
+		      ps->proxy_name ? ps->proxy_name : "");
 		return;
 	}
 

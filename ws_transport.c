@@ -20,7 +20,8 @@
 #include "mongoose.h"
 #include "debug.h"
 
-#define WS_MAX_FRAME_CHUNK 32768
+#define WS_MAX_FRAME_CHUNK   32768
+#define WS_MAX_FRAME_PAYLOAD (16U * 1024U * 1024U)
 
 enum ws_state {
 	WS_CONNECTING = 0,
@@ -38,7 +39,21 @@ struct ws_ctx {
 	int                 is_wss;
 	enum ws_state       state;
 	int                 freed;
+	int                 refcnt;
 };
+
+static void ws_ctx_ref(struct ws_ctx *ctx)
+{
+	if (ctx)
+		ctx->refcnt++;
+}
+
+static void ws_ctx_unref(struct ws_ctx *ctx)
+{
+	if (ctx && --ctx->refcnt <= 0) {
+		free(ctx);
+	}
+}
 
 static void ws_ctx_cleanup(struct ws_ctx *ctx)
 {
@@ -58,12 +73,13 @@ static void ws_ctx_cleanup(struct ws_ctx *ctx)
 		ctx->ws_bev = NULL;
 	}
 	free(ctx->host);
-	free(ctx);
+	ctx->host = NULL;
+	ws_ctx_unref(ctx);
 }
 
 static void ws_notify_app_event(struct ws_ctx *ctx, short what)
 {
-	if (!ctx || !ctx->app_bev)
+	if (!ctx || !ctx->app_bev || !ctx->ws_bev)
 		return;
 	if (!bufferevent_pair_get_partner(ctx->ws_bev))
 		return;
@@ -72,6 +88,16 @@ static void ws_notify_app_event(struct ws_ctx *ctx, short what)
 	bufferevent_getcb(ctx->app_bev, NULL, NULL, &ecb, &cbarg);
 	if (ecb)
 		ecb(ctx->app_bev, what, cbarg);
+}
+
+static void ws_close_and_notify(struct ws_ctx *ctx, short what)
+{
+	if (!ctx || ctx->freed)
+		return;
+	ws_ctx_ref(ctx);
+	ws_notify_app_event(ctx, what);
+	ws_ctx_cleanup(ctx);
+	ws_ctx_unref(ctx);
 }
 
 static int ws_send_frame(struct bufferevent *raw_bev, uint8_t opcode,
@@ -173,7 +199,14 @@ static void ws_app_read_cb(struct bufferevent *bev, void *arg)
 	struct ws_ctx *ctx = (struct ws_ctx *)arg;
 	if (!ctx || ctx->freed)
 		return;
+	ws_ctx_ref(ctx);
+	if (!ctx->ws_bev || !bufferevent_pair_get_partner(ctx->ws_bev)) {
+		ws_ctx_cleanup(ctx);
+		ws_ctx_unref(ctx);
+		return;
+	}
 	ws_flush_app_to_raw(ctx);
+	ws_ctx_unref(ctx);
 }
 
 static void ws_app_event_cb(struct bufferevent *bev, short what, void *arg)
@@ -182,12 +215,14 @@ static void ws_app_event_cb(struct bufferevent *bev, short what, void *arg)
 	struct ws_ctx *ctx = (struct ws_ctx *)arg;
 	if (!ctx || ctx->freed)
 		return;
+	ws_ctx_ref(ctx);
 	if (what & (BEV_EVENT_EOF | BEV_EVENT_ERROR)) {
 		if (ctx->state == WS_OPEN && ctx->raw_bev) {
 			ws_send_frame(ctx->raw_bev, 0x08, NULL, 0);
 		}
 		ws_ctx_cleanup(ctx);
 	}
+	ws_ctx_unref(ctx);
 }
 
 static void ws_raw_read_cb(struct bufferevent *bev, void *arg)
@@ -196,6 +231,7 @@ static void ws_raw_read_cb(struct bufferevent *bev, void *arg)
 	if (!ctx || ctx->freed)
 		return;
 
+	ws_ctx_ref(ctx);
 	struct evbuffer *in = bufferevent_get_input(bev);
 
 	if (ctx->state == WS_HANDSHAKE) {
@@ -203,16 +239,16 @@ static void ws_raw_read_cb(struct bufferevent *bev, void *arg)
 		if (eoh.pos < 0) {
 			if (evbuffer_get_length(in) > 16384) {
 				debug(LOG_ERR, "[WS] Handshake response too large");
-				ws_notify_app_event(ctx, BEV_EVENT_ERROR);
-				ws_ctx_cleanup(ctx);
-				return;
+				ws_close_and_notify(ctx, BEV_EVENT_ERROR);
 			}
-			return;
+			goto out;
 		}
 		size_t hlen = (size_t)eoh.pos + 4;
 		char *resp = malloc(hlen + 1);
-		if (!resp)
-			return;
+		if (!resp) {
+			ws_close_and_notify(ctx, BEV_EVENT_ERROR);
+			goto out;
+		}
 		evbuffer_remove(in, resp, hlen);
 		resp[hlen] = '\0';
 
@@ -220,9 +256,8 @@ static void ws_raw_read_cb(struct bufferevent *bev, void *arg)
 		    strncasecmp(resp, "HTTP/1.0 101", 12) != 0) {
 			debug(LOG_ERR, "[WS] Upgrade failed: %.120s", resp);
 			free(resp);
-			ws_notify_app_event(ctx, BEV_EVENT_ERROR);
-			ws_ctx_cleanup(ctx);
-			return;
+			ws_close_and_notify(ctx, BEV_EVENT_ERROR);
+			goto out;
 		}
 		free(resp);
 
@@ -230,11 +265,13 @@ static void ws_raw_read_cb(struct bufferevent *bev, void *arg)
 		debug(LOG_INFO, "[WS] WebSocket (%s) connected to %s:%d/~!frp",
 		      ctx->is_wss ? "wss" : "ws", ctx->host, ctx->port);
 		ws_notify_app_event(ctx, BEV_EVENT_CONNECTED);
+		if (ctx->freed)
+			goto out;
 		ws_flush_app_to_raw(ctx);
 	}
 
 	/* Parse RFC 6455 frames */
-	while (ctx->state == WS_OPEN && evbuffer_get_length(in) >= 2) {
+	while (!ctx->freed && ctx->state == WS_OPEN && evbuffer_get_length(in) >= 2) {
 		uint8_t hdr[14];
 		size_t avail = evbuffer_get_length(in);
 		evbuffer_copyout(in, hdr, avail < 14 ? avail : 14);
@@ -259,11 +296,11 @@ static void ws_raw_read_cb(struct bufferevent *bev, void *arg)
 			if (avail < hlen + 4) break;
 			hlen += 4;
 		}
-		if (plen > (16u * 1024u * 1024u)) {
-			debug(LOG_ERR, "[WS] Frame too large (%llu)", (unsigned long long)plen);
-			ws_notify_app_event(ctx, BEV_EVENT_ERROR);
-			ws_ctx_cleanup(ctx);
-			return;
+		if (plen > WS_MAX_FRAME_PAYLOAD) {
+			debug(LOG_ERR, "[WS] Frame payload too large (%llu bytes)",
+			      (unsigned long long)plen);
+			ws_close_and_notify(ctx, BEV_EVENT_ERROR);
+			goto out;
 		}
 		if (avail < hlen + plen)
 			break;
@@ -272,8 +309,10 @@ static void ws_raw_read_cb(struct bufferevent *bev, void *arg)
 		uint8_t *payload = NULL;
 		if (plen > 0) {
 			payload = malloc((size_t)plen);
-			if (!payload)
-				return;
+			if (!payload) {
+				ws_close_and_notify(ctx, BEV_EVENT_ERROR);
+				goto out;
+			}
 			evbuffer_remove(in, payload, (size_t)plen);
 			if (masked) {
 				const uint8_t *mkey = hdr + (hlen - 4);
@@ -285,9 +324,8 @@ static void ws_raw_read_cb(struct bufferevent *bev, void *arg)
 		if (opcode == 0x08) {
 			/* Close frame */
 			free(payload);
-			ws_notify_app_event(ctx, BEV_EVENT_EOF);
-			ws_ctx_cleanup(ctx);
-			return;
+			ws_close_and_notify(ctx, BEV_EVENT_EOF);
+			goto out;
 		} else if (opcode == 0x09) {
 			/* Ping -> Pong */
 			ws_send_frame(ctx->raw_bev, 0x0A, payload, (size_t)plen);
@@ -299,6 +337,9 @@ static void ws_raw_read_cb(struct bufferevent *bev, void *arg)
 		}
 		free(payload);
 	}
+
+out:
+	ws_ctx_unref(ctx);
 }
 
 static void ws_raw_event_cb(struct bufferevent *bev, short what, void *arg)
@@ -308,16 +349,22 @@ static void ws_raw_event_cb(struct bufferevent *bev, short what, void *arg)
 	if (!ctx || ctx->freed)
 		return;
 
+	ws_ctx_ref(ctx);
 	if (what & BEV_EVENT_CONNECTED) {
-		ws_send_upgrade(ctx);
+		if (!ctx->ws_bev || !bufferevent_pair_get_partner(ctx->ws_bev)) {
+			ws_ctx_cleanup(ctx);
+		} else {
+			ws_send_upgrade(ctx);
+		}
+		ws_ctx_unref(ctx);
 		return;
 	}
 
 	if (what & (BEV_EVENT_EOF | BEV_EVENT_ERROR)) {
 		debug(LOG_DEBUG, "[WS] Underlying connection closed/error (what=0x%x)", what);
-		ws_notify_app_event(ctx, what);
-		ws_ctx_cleanup(ctx);
+		ws_close_and_notify(ctx, what);
 	}
+	ws_ctx_unref(ctx);
 }
 
 struct bufferevent *ws_wrap_bev(struct event_base *base,
@@ -343,13 +390,22 @@ struct bufferevent *ws_wrap_bev(struct event_base *base,
 		return NULL;
 	}
 
+	ctx->host = strdup(host);
+	if (!ctx->host) {
+		free(ctx);
+		bufferevent_free(pair[0]);
+		bufferevent_free(pair[1]);
+		bufferevent_free(raw_bev);
+		return NULL;
+	}
+
 	ctx->app_bev = pair[0];
 	ctx->ws_bev = pair[1];
 	ctx->raw_bev = raw_bev;
-	ctx->host = strdup(host);
 	ctx->port = port;
 	ctx->is_wss = is_wss;
 	ctx->state = WS_CONNECTING;
+	ctx->refcnt = 1;
 
 	bufferevent_setcb(ctx->ws_bev, ws_app_read_cb, NULL, ws_app_event_cb, ctx);
 	bufferevent_enable(ctx->ws_bev, EV_READ | EV_WRITE);

@@ -83,11 +83,12 @@ static int parse_socks5_addr(const uint8_t *buf, int len, int *offset,
 			if (len < 2) return 0;
 			{
 				uint8_t domain_len = buf[pos++];
-				/* Enstrict bounds: reject domains exceeding SOCKS5_MAX_DOMAIN_LEN
-				 * or SOCKS5_ADDRES_LEN to prevent buffer overflow in addr[]. */
+				/* Enforce bounds: reject domains exceeding SOCKS5_MAX_DOMAIN_LEN
+				 * to prevent buffer overflow in addr[SOCKS5_ADDRES_LEN]. */
+				_Static_assert(SOCKS5_MAX_DOMAIN_LEN < SOCKS5_ADDRES_LEN,
+				               "SOCKS5_MAX_DOMAIN_LEN must fit inside addr[SOCKS5_ADDRES_LEN] with NUL");
 				if (domain_len == 0 ||
-				    domain_len > SOCKS5_MAX_DOMAIN_LEN ||
-				    domain_len >= SOCKS5_ADDRES_LEN) {
+				    domain_len > SOCKS5_MAX_DOMAIN_LEN) {
 					debug(LOG_ERR, "SOCKS5 domain length %u out of bounds", domain_len);
 					return 0;
 				}
@@ -270,7 +271,7 @@ void handle_socks5(struct proxy_client *client, struct bufferevent *bev, uint32_
 
 			if (buf[0] != 0x05) {
 				debug(LOG_ERR, "Unsupported SOCKS version: 0x%02x", buf[0]);
-				client->state = CLOSED;
+				client->state = SOCKS5_CLOSED;
 				if (c_conf->tcp_mux) {
 					tmux_stream_close(client->ctl_bev, &client->stream);
 				} else {
@@ -314,7 +315,7 @@ void handle_socks5(struct proxy_client *client, struct bufferevent *bev, uint32_
 			memmove(buf, buf + consumed, buf_len - consumed);
 			client->socks5_buf_len -= consumed;
 			if (!method_supported) {
-				client->state = CLOSED;
+				client->state = SOCKS5_CLOSED;
 				if (c_conf->tcp_mux) {
 					tmux_stream_close(client->ctl_bev, &client->stream);
 				} else {
@@ -337,7 +338,7 @@ void handle_socks5(struct proxy_client *client, struct bufferevent *bev, uint32_
 					struct evbuffer *tmp = evbuffer_new();
 					if (tmp) { evbuffer_add(tmp, aresp, 2); tmux_stream_write(client->ctl_bev, tmp, &client->stream); evbuffer_free(tmp); }
 				}
-				client->state = CLOSED;
+				client->state = SOCKS5_CLOSED;
 				return;
 			}
 			uint8_t ulen = buf[1];
@@ -365,7 +366,7 @@ void handle_socks5(struct proxy_client *client, struct bufferevent *bev, uint32_
 			memmove(buf, buf + aconsumed, buf_len - aconsumed);
 			client->socks5_buf_len -= aconsumed;
 			if (!ok) {
-				client->state = CLOSED;
+				client->state = SOCKS5_CLOSED;
 				if (c_conf->tcp_mux) tmux_stream_close(client->ctl_bev, &client->stream);
 				else { bufferevent_free(client->ctl_bev); client->ctl_bev = NULL; del_proxy_client_by_stream_id(client->stream_id); }
 				return;
@@ -381,7 +382,7 @@ void handle_socks5(struct proxy_client *client, struct bufferevent *bev, uint32_
 			if (buf[0] != 0x05 || buf[1] != 0x01 || buf[2] != 0x00) {
 				debug(LOG_ERR, "Invalid SOCKS5 request header: %02x %02x %02x", 
 				      buf[0], buf[1], buf[2]);
-				client->state = CLOSED;
+				client->state = SOCKS5_CLOSED;
 				if (c_conf->tcp_mux) {
 					tmux_stream_close(client->ctl_bev, &client->stream);
 				} else {
@@ -678,7 +679,7 @@ void tcp_proxy_c2s_cb(struct bufferevent *bev, void *ctx)
 				if (client->enc_pending) {
 					evbuffer_add_buffer(client->enc_pending, processed);
 				} else {
-					debug(LOG_ERR, "Stream %u: failed to stash encrypted data, dropping %d bytes",
+					debug(LOG_ERR, "Stream %u: failed to stash encrypted data, dropping %zu bytes",
 					      client->stream.id, evbuffer_get_length(processed));
 				}
 				evbuffer_free(processed);

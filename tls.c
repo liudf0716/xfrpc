@@ -17,6 +17,7 @@
 #include <event2/bufferevent_ssl.h>
 
 #include "tls.h"
+#include "ssl_compat.h"
 #include "config.h"
 #include "debug.h"
 
@@ -73,6 +74,15 @@ char *tls_get_key_file(void)
 }
 
 /**
+ * Get the TLS server_name from config. Used by QUIC transport.
+ */
+char *tls_get_server_name(void)
+{
+	struct common_conf *conf = get_common_config();
+	return conf ? conf->tls_server_name : NULL;
+}
+
+/**
  * Verify callback for SSL certificate chain.
  * Returns 1 to accept, 0 to reject.
  */
@@ -85,6 +95,64 @@ static int tls_verify_callback(int preverify_ok, X509_STORE_CTX *ctx)
 			  depth, X509_verify_cert_error_string(err));
 	}
 	return preverify_ok;
+}
+
+static int tls_configure_ca(SSL_CTX *ctx, const struct common_conf *conf)
+{
+	/* Load system default CA store first, and optionally combine with custom CA file (frp v0.72.0) */
+	int default_ca_ok = (SSL_CTX_set_default_verify_paths(ctx) == 1);
+	int has_ca = (conf->tls_trusted_ca_file && conf->tls_trusted_ca_file[0] != '\0');
+
+	if (has_ca) {
+		if (SSL_CTX_load_verify_locations(ctx, conf->tls_trusted_ca_file, NULL) != 1) {
+			debug(LOG_ERR, "[TLS] Failed to load CA file: %s", conf->tls_trusted_ca_file);
+			tls_log_errors("SSL_CTX_load_verify_locations");
+			return -1;
+		}
+		debug(LOG_DEBUG, "[TLS] CA file loaded (combined with system CAs): %s", conf->tls_trusted_ca_file);
+	} else {
+		if (!default_ca_ok) {
+			debug(LOG_ERR, "[TLS] Failed to load system default CA store");
+			tls_log_errors("SSL_CTX_set_default_verify_paths");
+			return -1;
+		}
+		debug(LOG_DEBUG, "[TLS] Using system default CA store");
+	}
+	SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, tls_verify_callback);
+	return 0;
+}
+
+static int tls_configure_client_cert(SSL_CTX *ctx, const struct common_conf *conf)
+{
+	int has_cert = (conf->tls_cert_file && conf->tls_cert_file[0] != '\0');
+	int has_key = (conf->tls_key_file && conf->tls_key_file[0] != '\0');
+
+	if (has_cert != has_key) {
+		debug(LOG_ERR, "[TLS] Both tls_cert_file and tls_key_file must be configured together");
+		return -1;
+	}
+	if (!has_cert)
+		return 0;
+
+	if (SSL_CTX_use_certificate_chain_file(ctx, conf->tls_cert_file) != 1) {
+		debug(LOG_ERR, "[TLS] Failed to load client cert: %s", conf->tls_cert_file);
+		tls_log_errors("SSL_CTX_use_certificate_chain_file");
+		return -1;
+	}
+	debug(LOG_DEBUG, "[TLS] Client certificate loaded: %s", conf->tls_cert_file);
+
+	if (SSL_CTX_use_PrivateKey_file(ctx, conf->tls_key_file, SSL_FILETYPE_PEM) != 1) {
+		debug(LOG_ERR, "[TLS] Failed to load private key: %s", conf->tls_key_file);
+		tls_log_errors("SSL_CTX_use_PrivateKey_file");
+		return -1;
+	}
+	if (SSL_CTX_check_private_key(ctx) != 1) {
+		debug(LOG_ERR, "[TLS] Private key does not match certificate");
+		tls_log_errors("SSL_CTX_check_private_key");
+		return -1;
+	}
+	debug(LOG_DEBUG, "[TLS] Private key loaded: %s", conf->tls_key_file);
+	return 0;
 }
 
 /**
@@ -110,53 +178,11 @@ int tls_init(void)
 	/* Set minimum TLS version to 1.2 */
 	SSL_CTX_set_min_proto_version(g_ssl_ctx, TLS1_2_VERSION);
 
-	/* Load system default CA store first, and optionally combine with custom CA file (frp v0.72.0) */
-	SSL_CTX_set_default_verify_paths(g_ssl_ctx);
-	if (conf->tls_trusted_ca_file) {
-		if (SSL_CTX_load_verify_locations(g_ssl_ctx, conf->tls_trusted_ca_file, NULL) != 1) {
-			debug(LOG_ERR, "[TLS] Failed to load CA file: %s", conf->tls_trusted_ca_file);
-			tls_log_errors("SSL_CTX_load_verify_locations");
-			SSL_CTX_free(g_ssl_ctx);
-			g_ssl_ctx = NULL;
-			return -1;
-		}
-		SSL_CTX_set_verify(g_ssl_ctx, SSL_VERIFY_PEER, tls_verify_callback);
-		debug(LOG_DEBUG, "[TLS] CA file loaded (combined with system CAs): %s", conf->tls_trusted_ca_file);
-	} else {
-		SSL_CTX_set_verify(g_ssl_ctx, SSL_VERIFY_PEER, tls_verify_callback);
-		debug(LOG_DEBUG, "[TLS] Using system default CA store");
-	}
-
-	/* Load client certificate + key (optional, for mutual TLS) */
-	if (conf->tls_cert_file) {
-		if (SSL_CTX_use_certificate_chain_file(g_ssl_ctx, conf->tls_cert_file) != 1) {
-			debug(LOG_ERR, "[TLS] Failed to load client cert: %s", conf->tls_cert_file);
-			tls_log_errors("SSL_CTX_use_certificate_chain_file");
-			SSL_CTX_free(g_ssl_ctx);
-			g_ssl_ctx = NULL;
-			return -1;
-		}
-		debug(LOG_DEBUG, "[TLS] Client certificate loaded: %s", conf->tls_cert_file);
-	}
-
-	if (conf->tls_key_file) {
-		if (SSL_CTX_use_PrivateKey_file(g_ssl_ctx, conf->tls_key_file, SSL_FILETYPE_PEM) != 1) {
-			debug(LOG_ERR, "[TLS] Failed to load private key: %s", conf->tls_key_file);
-			tls_log_errors("SSL_CTX_use_PrivateKey_file");
-			SSL_CTX_free(g_ssl_ctx);
-			g_ssl_ctx = NULL;
-			return -1;
-		}
-
-		/* Verify private key matches certificate */
-		if (conf->tls_cert_file && SSL_CTX_check_private_key(g_ssl_ctx) != 1) {
-			debug(LOG_ERR, "[TLS] Private key does not match certificate");
-			tls_log_errors("SSL_CTX_check_private_key");
-			SSL_CTX_free(g_ssl_ctx);
-			g_ssl_ctx = NULL;
-			return -1;
-		}
-		debug(LOG_DEBUG, "[TLS] Private key loaded: %s", conf->tls_key_file);
+	if (tls_configure_ca(g_ssl_ctx, conf) != 0 ||
+	    tls_configure_client_cert(g_ssl_ctx, conf) != 0) {
+		SSL_CTX_free(g_ssl_ctx);
+		g_ssl_ctx = NULL;
+		return -1;
 	}
 
 	debug(LOG_INFO, "[TLS] SSL context initialized (TLS 1.2+)");
@@ -207,35 +233,51 @@ struct bufferevent *tls_wrap_bev(struct event_base *base, struct bufferevent *be
 		return NULL;
 	}
 
-	/* Set SNI hostname for server certificate verification */
+	/* Set SNI hostname and verify target for server certificate verification.
+	 * Empty tls_server_name ("") is treated as unset and falls back to server_addr. */
 	struct common_conf *conf = get_common_config();
-	const char *sni_host = (conf->tls_server_name && conf->tls_server_name[0] != '\0')
-		? conf->tls_server_name : conf->server_addr;
+	if (!conf) {
+		debug(LOG_ERR, "[TLS] missing common configuration");
+		SSL_free(ssl);
+		evutil_closesocket(fd);
+		return NULL;
+	}
 
-	/* Set hostname or IP SAN for verification */
-	SSL_set_hostflags(ssl, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
-	if (sni_host && sni_host[0] != '\0') {
-		struct in_addr addr4;
-		struct in6_addr addr6;
-		int is_ip = (inet_pton(AF_INET, sni_host, &addr4) == 1 ||
-			     inet_pton(AF_INET6, sni_host, &addr6) == 1);
-		if (!is_ip) {
-			SSL_set_tlsext_host_name(ssl, sni_host);
-			debug(LOG_DEBUG, "[TLS] SNI set to: %s", sni_host);
-			if (SSL_set1_host(ssl, sni_host) != 1) {
-				debug(LOG_ERR, "[TLS] SSL_set1_host failed for %s", sni_host);
-				SSL_free(ssl);
-				evutil_closesocket(fd);
-				return NULL;
-			}
-		} else {
-			X509_VERIFY_PARAM *param = SSL_get0_param(ssl);
-			if (!param || X509_VERIFY_PARAM_set1_ip_asc(param, sni_host) != 1) {
-				debug(LOG_ERR, "[TLS] X509_VERIFY_PARAM_set1_ip_asc failed for %s", sni_host);
-				SSL_free(ssl);
-				evutil_closesocket(fd);
-				return NULL;
-			}
+	const char *sni_host = (conf->tls_server_name && conf->tls_server_name[0] != '\0') ?
+			       conf->tls_server_name : conf->server_addr;
+	if (!sni_host || sni_host[0] == '\0') {
+		debug(LOG_ERR, "[TLS] missing server address/SNI for verification");
+		SSL_free(ssl);
+		evutil_closesocket(fd);
+		return NULL;
+	}
+
+	struct in_addr addr4;
+	struct in6_addr addr6;
+	int is_ip = (inet_pton(AF_INET, sni_host, &addr4) == 1 ||
+		     inet_pton(AF_INET6, sni_host, &addr6) == 1);
+	if (!is_ip) {
+		if (SSL_set_tlsext_host_name(ssl, sni_host) != 1) {
+			debug(LOG_ERR, "[TLS] SSL_set_tlsext_host_name failed for '%s'", sni_host);
+			SSL_free(ssl);
+			evutil_closesocket(fd);
+			return NULL;
+		}
+		debug(LOG_DEBUG, "[TLS] SNI set to: %s", sni_host);
+		SSL_set_hostflags(ssl, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
+		if (xfrpc_ssl_set1_host(ssl, sni_host) != 1) {
+			debug(LOG_ERR, "[TLS] failed to set host verify for '%s'", sni_host);
+			SSL_free(ssl);
+			evutil_closesocket(fd);
+			return NULL;
+		}
+	} else {
+		X509_VERIFY_PARAM *param = SSL_get0_param(ssl);
+		if (!param || X509_VERIFY_PARAM_set1_ip_asc(param, sni_host) != 1) {
+			debug(LOG_ERR, "[TLS] failed to set IP verify for '%s'", sni_host);
+			SSL_free(ssl);
+			evutil_closesocket(fd);
+			return NULL;
 		}
 	}
 
@@ -313,8 +355,17 @@ int tls_load_certs_to_ctx(void *vctx)
 	struct common_conf *conf = get_common_config();
 	if (!conf) return 0; /* no config, nothing to load */
 
+	int has_ca = (conf->tls_trusted_ca_file && conf->tls_trusted_ca_file[0] != '\0');
+	int has_cert = (conf->tls_cert_file && conf->tls_cert_file[0] != '\0');
+	int has_key = (conf->tls_key_file && conf->tls_key_file[0] != '\0');
+	if (has_cert != has_key) {
+		debug(LOG_ERR, "[TLS/QUIC] Both tls_cert_file and tls_key_file must be configured together");
+		return -1;
+	}
+
 	/* Load CA for server verification */
-	if (conf->tls_trusted_ca_file) {
+	int default_ca_ok = (SSL_CTX_set_default_verify_paths(ctx) == 1);
+	if (has_ca) {
 		if (SSL_CTX_load_verify_locations(ctx,
 				conf->tls_trusted_ca_file, NULL) != 1) {
 			debug(LOG_ERR, "[TLS/QUIC] Failed to load CA: %s",
@@ -328,35 +379,39 @@ int tls_load_certs_to_ctx(void *vctx)
 	} else {
 		/* No CA file: still verify the peer against system defaults
 		 * instead of silently running unverified. */
-		SSL_CTX_set_default_verify_paths(ctx);
+		if (!default_ca_ok) {
+			debug(LOG_ERR, "[TLS/QUIC] Failed to load system default CA store");
+			return -1;
+		}
 		SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, tls_verify_callback);
 		debug(LOG_INFO, "[TLS/QUIC] Using system default CA store");
 	}
 
 	/* Load client certificate (for mTLS) */
-	if (conf->tls_cert_file) {
+	if (has_cert) {
 		if (SSL_CTX_use_certificate_chain_file(ctx,
 				conf->tls_cert_file) != 1) {
 			debug(LOG_ERR, "[TLS/QUIC] Failed to load cert: %s",
 			      conf->tls_cert_file);
 			tls_log_errors("QUIC cert load");
-		} else {
-			debug(LOG_INFO, "[TLS/QUIC] Client cert loaded: %s",
-			      conf->tls_cert_file);
+			return -1;
 		}
+		debug(LOG_INFO, "[TLS/QUIC] Client cert loaded: %s",
+		      conf->tls_cert_file);
 	}
 
 	/* Load client private key */
-	if (conf->tls_key_file) {
+	if (has_key) {
 		if (SSL_CTX_use_PrivateKey_file(ctx,
-				conf->tls_key_file, SSL_FILETYPE_PEM) != 1) {
-			debug(LOG_ERR, "[TLS/QUIC] Failed to load key: %s",
+				conf->tls_key_file, SSL_FILETYPE_PEM) != 1 ||
+		    SSL_CTX_check_private_key(ctx) != 1) {
+			debug(LOG_ERR, "[TLS/QUIC] Failed to load/verify key: %s",
 			      conf->tls_key_file);
 			tls_log_errors("QUIC key load");
-		} else {
-			debug(LOG_INFO, "[TLS/QUIC] Private key loaded: %s",
-			      conf->tls_key_file);
+			return -1;
 		}
+		debug(LOG_INFO, "[TLS/QUIC] Private key loaded: %s",
+		      conf->tls_key_file);
 	}
 
 	return 0;

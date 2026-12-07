@@ -75,7 +75,9 @@ enum msg_type wire_v2_id_to_msg_type(uint16_t id)
 int wire_v2_encode_frame(uint16_t type, const uint8_t *payload, uint32_t plen,
 			 uint8_t **out, size_t *out_len)
 {
-	size_t total = 8 + plen;
+	if (plen > WIRE_V2_MAX_PAYLOAD || (plen > 0 && !payload) || !out || !out_len)
+		return -1;
+	size_t total = (size_t)8 + (size_t)plen;
 	uint8_t *buf = malloc(total);
 	if (!buf)
 		return -1;
@@ -106,11 +108,11 @@ int wire_v2_parse_frame(const uint8_t *buf, size_t len, uint16_t *type,
 	}
 	uint32_t l = ((uint32_t)buf[4] << 24) | ((uint32_t)buf[5] << 16) |
 		     ((uint32_t)buf[6] << 8) | (uint32_t)buf[7];
-	if (l > 64 * 1024) {
+	if (l > WIRE_V2_MAX_PAYLOAD) {
 		debug(LOG_ERR, "v2 frame payload %u too large", l);
 		return -1;
 	}
-	if (len < 8 + l)
+	if (len < (size_t)8 + (size_t)l)
 		return 0;
 	*type = ((uint16_t)buf[0] << 8) | buf[1];
 	*payload = buf + 8;
@@ -255,7 +257,8 @@ int wire_v2_encode_message(enum msg_type t, const char *json, size_t jlen,
 			   uint8_t **out, size_t *out_len)
 {
 	uint16_t id = wire_v2_msg_type_to_id(t);
-	if (!id || jlen > (size_t)UINT32_MAX - 2)
+	if (!id || !out || !out_len || (jlen > 0 && !json) ||
+	    jlen > (size_t)WIRE_V2_MAX_PAYLOAD - 2)
 		return -1;
 	uint32_t plen = (uint32_t)(2 + jlen);
 	uint8_t *payload = malloc(plen);
@@ -273,13 +276,15 @@ int wire_v2_encode_message(enum msg_type t, const char *json, size_t jlen,
 int wire_v2_payload_to_v1(const uint8_t *payload, uint32_t plen,
 			  uint8_t **v1, size_t *v1_len)
 {
-	if (!payload || plen < 2)
+	if (!payload || !v1 || !v1_len || plen < 2)
 		return -1;
 	uint16_t id = ((uint16_t)payload[0] << 8) | payload[1];
 	enum msg_type t = wire_v2_id_to_msg_type(id);
 	if (!t)
 		return -1;
-	uint32_t jlen = plen - 2;
+	size_t jlen = (size_t)(plen - 2);
+	if (jlen > SIZE_MAX - sizeof(struct msg_hdr))
+		return -1;
 	size_t total = sizeof(struct msg_hdr) + jlen;
 	uint8_t *buf = calloc(1, total);
 	if (!buf)

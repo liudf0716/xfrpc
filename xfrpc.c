@@ -27,7 +27,9 @@
 #include "tcp_redir.h"
 
 #include "plugins/youtubedl.h"
+#ifdef XFRPC_ENABLE_UNSAFE_PLUGINS
 #include "plugins/telnetd.h"
+#endif
 #include "plugins/instaloader.h"
 #include "plugins/httpd.h"
 
@@ -52,11 +54,23 @@ static void start_xfrpc_local_service(void)
 			continue;
 
 		if (strcmp(ps->plugin, "telnetd") == 0) {
-			simple_telnetd_start(ps->local_port);
+#ifdef XFRPC_ENABLE_UNSAFE_PLUGINS
+			simple_telnetd_start_addr(ps->local_ip, ps->local_port);
+#else
+			debug(LOG_ERR, "plugin 'telnetd' is disabled at build time; rebuild with -DENABLE_UNSAFE_PLUGINS=ON");
+#endif
 		} else if (strcmp(ps->plugin, "instaloader") == 0) {
+#ifdef XFRPC_ENABLE_UNSAFE_PLUGINS
 			start_instaloader_service(ps->local_port);
+#else
+			debug(LOG_ERR, "plugin 'instaloader' is disabled at build time; rebuild with -DENABLE_UNSAFE_PLUGINS=ON");
+#endif
 		} else if (strcmp(ps->plugin, "youtubedl") == 0) {
+#ifdef XFRPC_ENABLE_UNSAFE_PLUGINS
 			start_youtubedl_service(ps->local_port);
+#else
+			debug(LOG_ERR, "plugin 'youtubedl' is disabled at build time; rebuild with -DENABLE_UNSAFE_PLUGINS=ON");
+#endif
 		} else if (strcmp(ps->plugin, "instaloader_redir") == 0) {
 			start_tcp_redir_service(ps);
 		} else if (strcmp(ps->plugin, "httpd") == 0) {
@@ -69,6 +83,28 @@ static void start_xfrpc_local_service(void)
 			continue;
 		} else {
 			debug(LOG_ERR, "start_xfrpc_local_service: unknown plugin %s", ps->plugin);
+		}
+	}
+}
+
+void stop_reloadable_local_services(void)
+{
+	stop_tcp_redir_services();
+	stop_httpd_service();
+}
+
+void start_reloadable_local_services(void)
+{
+	struct proxy_service *ps, *ps_tmp;
+	struct proxy_service *all_ps = get_all_proxy_services();
+
+	HASH_ITER(hh, all_ps, ps, ps_tmp) {
+		if (!ps->plugin)
+			continue;
+		if (strcmp(ps->plugin, "instaloader_redir") == 0) {
+			start_tcp_redir_service(ps);
+		} else if (strcmp(ps->plugin, "httpd") == 0) {
+			start_httpd_service(ps);
 		}
 	}
 }
@@ -87,6 +123,7 @@ void xfrpc_loop(void)
 	start_xfrpc_local_service();
 	init_main_control();
 	run_control();
+	stop_reloadable_local_services();
 	close_main_control();
 	free_all_proxy_services(); /* Clean up all proxy service configurations */
 	free_common_config();      /* Clean up common configuration */

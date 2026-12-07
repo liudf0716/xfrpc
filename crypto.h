@@ -41,6 +41,9 @@ size_t get_encrypt_block_size(void);
  * @return Size of decrypted data
  */
 size_t decrypt_data(const uint8_t *enc_data, size_t enc_len, struct frp_coder *decoder, uint8_t **ret);
+size_t decrypt_data_with_iv(const uint8_t *enc_data, size_t enc_len,
+			    struct frp_coder *decoder, const uint8_t *iv,
+			    uint8_t **ret);
 
 /**
  * @brief Check if encoder is initialized
@@ -103,6 +106,9 @@ uint8_t *encrypt_iv(uint8_t *iv_buf, size_t iv_len);
  * @return Size of encrypted data
  */
 size_t encrypt_data(const uint8_t *src_data, size_t srclen, struct frp_coder *encoder, uint8_t **ret);
+size_t encrypt_data_with_iv(const uint8_t *src_data, size_t srclen,
+			    struct frp_coder *encoder, const uint8_t *iv,
+			    uint8_t **ret);
 
 /**
  * @brief Get main encoder instance

@@ -216,27 +216,40 @@ static int send_nathole_visitor(struct xtcp_session *sess, int pre_check)
 				   sess->vi->conf->visitor_name) == 0 &&
 			    stun_cache[i].valid) {
 				/* mapped_addrs */
-				vmsg.mapped_addrs = calloc(stun_cache[i].mapped_addrs_count,
-							   sizeof(char *));
-				for (int j = 0; j < stun_cache[i].mapped_addrs_count; j++)
-					vmsg.mapped_addrs[j] = stun_cache[i].mapped_addrs[j];
-				vmsg.mapped_addrs_count = stun_cache[i].mapped_addrs_count;
-
-				/* assisted_addrs (local_ip:port pairs) */
-				vmsg.assisted_addrs = calloc(stun_cache[i].local_ips_count,
-							     sizeof(char *));
-				for (int j = 0; j < stun_cache[i].local_ips_count; j++) {
-					char *a = malloc(128);
-					if (a) {
-						snprintf(a, 128, "%s:%s",
-							 stun_cache[i].local_ips[j],
-							 stun_cache[i].local_addr);
-						vmsg.assisted_addrs[j] = a;
-					} else {
-						vmsg.assisted_addrs[j] = NULL;
+				if (stun_cache[i].mapped_addrs_count > 0) {
+					vmsg.mapped_addrs = calloc(stun_cache[i].mapped_addrs_count,
+								   sizeof(char *));
+					if (vmsg.mapped_addrs) {
+						for (int j = 0; j < stun_cache[i].mapped_addrs_count; j++)
+							vmsg.mapped_addrs[j] = stun_cache[i].mapped_addrs[j];
+						vmsg.mapped_addrs_count = stun_cache[i].mapped_addrs_count;
 					}
 				}
-				vmsg.assisted_addrs_count = stun_cache[i].local_ips_count;
+
+				/* assisted_addrs (local_ip:port pairs) */
+				if (stun_cache[i].local_ips_count > 0) {
+					vmsg.assisted_addrs = calloc(stun_cache[i].local_ips_count,
+								     sizeof(char *));
+					if (vmsg.assisted_addrs) {
+						int actual = 0;
+						for (int j = 0; j < stun_cache[i].local_ips_count; j++) {
+							char addr_buf[144];
+							if (stun_cache[i].local_addr[0] != '\0')
+								snprintf(addr_buf, sizeof(addr_buf), "%s:%s",
+									 stun_cache[i].local_ips[j],
+									 stun_cache[i].local_addr);
+							else
+								snprintf(addr_buf, sizeof(addr_buf), "%s",
+									 stun_cache[i].local_ips[j]);
+							vmsg.assisted_addrs[actual] = strdup(addr_buf);
+							if (vmsg.assisted_addrs[actual])
+								actual++;
+						}
+						vmsg.assisted_addrs_count = actual;
+					}
+				}
+				if (stun_cache[i].udp_fd < 0)
+					stun_cache[i].valid = 0;
 				break;
 			}
 		}
@@ -415,9 +428,11 @@ void xtcp_handle_precheck_resp(struct xtcp_session *sess,
 			sizeof(cache->visitor_name) - 1);
 	}
 
-	if (cache && cache->valid) {
-		/* Use cached STUN result */
+	if (cache && cache->valid && cache->udp_fd >= 0) {
+		/* Use cached STUN result and claim its socket */
 		debug(LOG_DEBUG, "XTCP: using cached STUN result");
+		sess->udp_fd = cache->udp_fd;
+		cache->udp_fd = -1;
 		xtcp_start_exchange(sess);
 		return;
 	}
@@ -453,12 +468,17 @@ void xtcp_handle_precheck_resp(struct xtcp_session *sess,
 
 	debug(LOG_INFO, "XTCP: STUN discovered %d addresses", sresult.addr_count);
 
-	/* Cache results - keep socket alive for hole-punching */
+	/* Cache results and attach socket to current session */
 	if (cache) {
-		for (int i = 0; i < sresult.addr_count && i < MAX_MAPPED_ADDRS; i++) {
+		int mapped_cnt = sresult.addr_count > MAX_MAPPED_ADDRS ?
+				 MAX_MAPPED_ADDRS : sresult.addr_count;
+		if (mapped_cnt < 0)
+			mapped_cnt = 0;
+		for (int i = 0; i < mapped_cnt; i++) {
 			strncpy(cache->mapped_addrs[i], sresult.addrs[i].addr, 63);
+			cache->mapped_addrs[i][63] = '\0';
 		}
-		cache->mapped_addrs_count = sresult.addr_count;
+		cache->mapped_addrs_count = mapped_cnt;
 
 		/* Store local address */
 		char local_ip[64];
@@ -469,29 +489,36 @@ void xtcp_handle_precheck_resp(struct xtcp_session *sess,
 
 		/* Classify NAT */
 		const char *addr_ptrs[MAX_MAPPED_ADDRS];
-		for (int i = 0; i < sresult.addr_count; i++)
+		for (int i = 0; i < mapped_cnt; i++)
 			addr_ptrs[i] = sresult.addrs[i].addr;
 
 		char local_ips[MAX_ASSISTED_ADDRS][64];
 		int n_local = list_local_ips(local_ips, MAX_ASSISTED_ADDRS);
+		if (n_local < 0)
+			n_local = 0;
+		if (n_local > MAX_ASSISTED_ADDRS)
+			n_local = MAX_ASSISTED_ADDRS;
 		cache->local_ips_count = n_local;
-		for (int i = 0; i < n_local; i++)
+		for (int i = 0; i < n_local; i++) {
 			strncpy(cache->local_ips[i], local_ips[i], 63);
+			cache->local_ips[i][63] = '\0';
+		}
 
 		const char *lip_ptrs[MAX_ASSISTED_ADDRS];
 		for (int i = 0; i < n_local; i++)
 			lip_ptrs[i] = cache->local_ips[i];
 
-		if (classify_nat_feature(addr_ptrs, sresult.addr_count,
+		if (classify_nat_feature(addr_ptrs, mapped_cnt,
 					 lip_ptrs, n_local,
 					 &cache->nat_feat) == 0) {
 			debug(LOG_INFO, "XTCP: NAT type=%s, behavior=%s",
 			      cache->nat_feat.nat_type, cache->nat_feat.behavior);
 		}
-		cache->udp_fd = stun_fd;  /* Save socket for hole-punch */
 		cache->valid = 1;
+		sess->udp_fd = stun_fd;
+		cache->udp_fd = -1;
 	} else {
-		close(stun_fd);
+		sess->udp_fd = stun_fd;
 	}
 
 	/* Step 3: Exchange Info */
@@ -526,15 +553,19 @@ static void xtcp_handle_nat_hole_resp_impl(struct xtcp_session *sess,
 	/* Store candidate and assisted addresses for probe sending */
 	int cand_cnt = 0;
 	for (int i = 0; i < resp->candidate_addrs_count && cand_cnt < MAX_CANDIDATE_ADDRS; i++) {
-		if (resp->candidate_addrs[i])
-			sess->candidate_addrs[cand_cnt++] = strdup(resp->candidate_addrs[i]);
+		if (!resp->candidate_addrs[i]) continue;
+		char *dup = strdup(resp->candidate_addrs[i]);
+		if (dup)
+			sess->candidate_addrs[cand_cnt++] = dup;
 	}
 	sess->candidate_addrs_count = cand_cnt;
 
 	int ass_cnt = 0;
 	for (int i = 0; i < resp->assisted_addrs_count && ass_cnt < MAX_CANDIDATE_ADDRS; i++) {
-		if (resp->assisted_addrs[i])
-			sess->assisted_addrs[ass_cnt++] = strdup(resp->assisted_addrs[i]);
+		if (!resp->assisted_addrs[i]) continue;
+		char *dup = strdup(resp->assisted_addrs[i]);
+		if (dup)
+			sess->assisted_addrs[ass_cnt++] = dup;
 	}
 	sess->assisted_addrs_count = ass_cnt;
 
@@ -546,9 +577,12 @@ static void xtcp_handle_nat_hole_resp_impl(struct xtcp_session *sess,
 	sess->send_random_ports = resp->behavior_send_random_ports;
 	sess->listen_random_ports = resp->behavior_listen_random_ports;
 
-	/* Store candidate port ranges */
-	sess->candidate_ports_count = resp->candidate_ports_count;
-	for (int i = 0; i < resp->candidate_ports_count && i < 16; i++) {
+	/* Store candidate port ranges (clamped to array capacity 16) */
+	int pc = resp->candidate_ports_count;
+	if (pc < 0) pc = 0;
+	if (pc > 16) pc = 16;
+	sess->candidate_ports_count = pc;
+	for (int i = 0; i < pc; i++) {
 		sess->candidate_ports_from[i] = resp->candidate_ports_from[i];
 		sess->candidate_ports_to[i] = resp->candidate_ports_to[i];
 	}
@@ -558,38 +592,41 @@ static void xtcp_handle_nat_hole_resp_impl(struct xtcp_session *sess,
 	      sess->sid,
 	      sess->is_sender ? "sender" : "receiver",
 	      resp->behavior_mode,
-	      resp->candidate_addrs_count,
-	      resp->assisted_addrs_count,
+	      sess->candidate_addrs_count,
+	      sess->assisted_addrs_count,
 	      sess->ttl, sess->send_delay_ms, sess->read_timeout_ms);
 
 	/* Prepare UDP socket for hole-punching.
-	 * Reuse the STUN socket to preserve NAT mapping. */
-	int reused_fd = -1;
-	for (int i = 0; i < stun_cache_count; i++) {
-		if (strcmp(stun_cache[i].visitor_name,
-			   sess->vi->conf->visitor_name) == 0 &&
-		    stun_cache[i].valid && stun_cache[i].udp_fd >= 0) {
-			reused_fd = stun_cache[i].udp_fd;
-			stun_cache[i].udp_fd = -1; /* Transfer ownership */
-			break;
+	 * Reuse the STUN socket already attached to sess (or cache) to preserve NAT mapping. */
+	if (sess->udp_fd < 0) {
+		int reused_fd = -1;
+		for (int i = 0; i < stun_cache_count; i++) {
+			if (strcmp(stun_cache[i].visitor_name,
+				   sess->vi->conf->visitor_name) == 0 &&
+			    stun_cache[i].valid && stun_cache[i].udp_fd >= 0) {
+				reused_fd = stun_cache[i].udp_fd;
+				stun_cache[i].udp_fd = -1; /* Transfer ownership */
+				stun_cache[i].valid = 0;
+				break;
+			}
 		}
-	}
 
-	if (reused_fd >= 0) {
-		sess->udp_fd = reused_fd;
-		debug(LOG_DEBUG, "XTCP: reusing STUN socket fd=%d for hole-punch", reused_fd);
-	} else {
-		sess->udp_fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-		if (sess->udp_fd < 0) {
-			debug(LOG_ERR, "XTCP: socket() failed: %s", strerror(errno));
-			xtcp_cleanup(sess);
-			return;
-		}
-		struct sockaddr_in bind_addr;
-		memset(&bind_addr, 0, sizeof(bind_addr));
-		bind_addr.sin_family = AF_INET;
-		if (bind(sess->udp_fd, (struct sockaddr *)&bind_addr, sizeof(bind_addr)) < 0) {
-			debug(LOG_WARNING, "XTCP: bind() failed: %s", strerror(errno));
+		if (reused_fd >= 0) {
+			sess->udp_fd = reused_fd;
+			debug(LOG_DEBUG, "XTCP: reusing STUN socket fd=%d for hole-punch", reused_fd);
+		} else {
+			sess->udp_fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+			if (sess->udp_fd < 0) {
+				debug(LOG_ERR, "XTCP: socket() failed: %s", strerror(errno));
+				xtcp_cleanup(sess);
+				return;
+			}
+			struct sockaddr_in bind_addr;
+			memset(&bind_addr, 0, sizeof(bind_addr));
+			bind_addr.sin_family = AF_INET;
+			if (bind(sess->udp_fd, (struct sockaddr *)&bind_addr, sizeof(bind_addr)) < 0) {
+				debug(LOG_WARNING, "XTCP: bind() failed: %s", strerror(errno));
+			}
 		}
 	}
 
@@ -840,7 +877,7 @@ static void xtcp_udp_recv_cb(evutil_socket_t fd, short events, void *ctx)
 	/* Verify SID matches */
 	if (!sid_msg.sid || strcmp(sid_msg.sid, sess->sid) != 0) {
 		debug(LOG_WARNING, "XTCP: SID mismatch: got '%s', expected '%s'",
-		      sid_msg.sid, sess->sid);
+		      sid_msg.sid ? sid_msg.sid : "(null)", sess->sid);
 		nathole_sid_msg_free(&sid_msg);
 		return;
 	}
@@ -1008,11 +1045,11 @@ static void xtcp_tunnel_udp_recv_cb(evutil_socket_t fd, short events, void *ctx)
 	ssize_t n = recvfrom(fd, buf, sizeof(buf), 0,
 			     (struct sockaddr *)&from, &from_len);
 	if (n <= 0) return;
-
-	if (from.sin_family != AF_INET ||
+	if (from_len < sizeof(struct sockaddr_in) ||
+	    from.sin_family != AF_INET ||
 	    from.sin_addr.s_addr != sess->peer_addr.sin_addr.s_addr ||
 	    from.sin_port != sess->peer_addr.sin_port) {
-		debug(LOG_WARNING, "XTCP: ignoring raw UDP packet from unexpected peer");
+		debug(LOG_DEBUG, "XTCP: dropping UDP packet from unexpected peer");
 		return;
 	}
 
@@ -1094,12 +1131,12 @@ static void xtcp_enter_tunnel(struct xtcp_session *sess)
 	/* Initialize tunnel encryption if configured */
 	if (sess->vi->conf->use_encryption && sess->secret_key) {
 		sess->encoder = new_coder(sess->secret_key, "xtcp-tunnel");
-		if (!sess->encoder) {
-			debug(LOG_ERR, "XTCP: failed to create tunnel encoder");
+		sess->decoder = new_coder(sess->secret_key, "xtcp-tunnel");
+		if (!sess->encoder || !sess->decoder) {
+			debug(LOG_ERR, "XTCP: new_coder failed for tunnel encryption");
 			xtcp_cleanup(sess);
 			return;
 		}
-		sess->decoder = NULL; /* Created per-packet with received IV */
 		sess->use_encryption = 1;
 		debug(LOG_INFO, "XTCP: tunnel encryption enabled (AES-128-CFB)");
 	}
@@ -1160,36 +1197,42 @@ static void xtcp_user_read_cb(struct bufferevent *bev, void *ctx)
 	}
 #endif
 
-	/* Fallback: raw UDP with framing (chunked to fit UDP MTU and uint16_t frame_len) */
-	while ((len = evbuffer_get_length(input)) > 0) {
-		size_t chunk_len = len > 1400 ? 1400 : len;
-		uint8_t *data = evbuffer_pullup(input, (ssize_t)chunk_len);
+	/* Fallback: raw UDP with chunked framing (<= 1400B plaintext per datagram) */
+	while (evbuffer_get_length(input) > 0) {
+		size_t avail = evbuffer_get_length(input);
+		size_t chunk_len = avail > 1400 ? 1400 : avail;
+		uint8_t *data = evbuffer_pullup(input, chunk_len);
 		if (!data) break;
 
-		uint8_t frame[1500];
+		uint8_t frame[2 + 16 + 1400];
 		uint16_t frame_len;
 		size_t payload_len;
 
 		if (sess->use_encryption) {
 			if (!sess->encoder) {
-				debug(LOG_ERR, "XTCP: missing encoder for encrypted tunnel");
+				debug(LOG_ERR, "XTCP: missing encoder");
+				break;
+			}
+			uint8_t iv[16];
+			if (RAND_bytes(iv, sizeof(iv)) != 1) {
+				debug(LOG_ERR, "XTCP: RAND_bytes failed");
 				break;
 			}
 			/* Encrypt data: IV(16) + encrypted_data */
 			uint8_t *enc_data = NULL;
-			RAND_bytes(sess->encoder->iv, 16);
-			crypto_reset_cipher_ctx(sess->encoder);
-			size_t enc_len = encrypt_data(data, chunk_len, sess->encoder, &enc_data);
-			if (enc_len == 0 || !enc_data || 16 + enc_len + 2 > sizeof(frame)) {
-				debug(LOG_ERR, "XTCP: encrypt failed");
+			size_t enc_len = encrypt_data_with_iv(data, chunk_len,
+							      sess->encoder, iv,
+							      &enc_data);
+			if (enc_len == 0 || !enc_data || enc_len != chunk_len) {
 				free(enc_data);
+				debug(LOG_ERR, "XTCP: encrypt failed");
 				break;
 			}
 			/* Frame: [2-byte len][16-byte IV][encrypted data] */
 			payload_len = 16 + enc_len;
 			frame_len = htons((uint16_t)payload_len);
 			memcpy(frame, &frame_len, 2);
-			memcpy(frame + 2, sess->encoder->iv, 16);
+			memcpy(frame + 2, iv, 16);
 			memcpy(frame + 18, enc_data, enc_len);
 			free(enc_data);
 		} else {
@@ -1200,12 +1243,12 @@ static void xtcp_user_read_cb(struct bufferevent *bev, void *ctx)
 		}
 
 		ssize_t sent = sendto(sess->udp_fd, frame, payload_len + 2, 0,
-			      (struct sockaddr *)&sess->peer_addr,
-			      sizeof(sess->peer_addr));
+				      (struct sockaddr *)&sess->peer_addr,
+				      sizeof(sess->peer_addr));
 		if (sent == (ssize_t)(payload_len + 2)) {
 			evbuffer_drain(input, chunk_len);
 		} else {
-			if (sent < 0) {
+			if (sent < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
 				debug(LOG_WARNING, "XTCP: sendto failed: %s", strerror(errno));
 			}
 			break;
@@ -1220,7 +1263,7 @@ static void xtcp_process_udp_frame(struct xtcp_session *sess)
 		/* Parse 2-byte length header */
 		uint16_t frame_len = ntohs(*(uint16_t *)sess->udp_recv_buf);
 
-		if (frame_len == 0 || frame_len > 65535) {
+		if (frame_len == 0) {
 			debug(LOG_WARNING, "XTCP: invalid frame length %u", frame_len);
 			/* Corrupt frame, clear buffer */
 			sess->udp_recv_len = 0;
@@ -1237,18 +1280,18 @@ static void xtcp_process_udp_frame(struct xtcp_session *sess)
 		size_t payload_len = frame_len;
 
 		if (sess->use_encryption) {
-			if (!sess->encoder || frame_len <= 16) {
-				debug(LOG_WARNING, "XTCP: dropping invalid encrypted frame (len=%u)", frame_len);
+			if (frame_len <= 16 || !sess->decoder) {
+				debug(LOG_WARNING,
+				      "XTCP: dropping invalid encrypted frame (len=%u)",
+				      frame_len);
 			} else {
 				/* Decrypt: first 16 bytes are IV, rest is encrypted data */
 				uint8_t *dec_data = NULL;
-				struct frp_coder decoder = {0};
-				memcpy(decoder.key, sess->encoder->key, 16);
-				memcpy(decoder.iv, payload, 16);
-
-				size_t dec_len = decrypt_data(payload + 16, payload_len - 16,
-							      &decoder, &dec_data);
-				crypto_reset_cipher_ctx(&decoder);
+				size_t dec_len = decrypt_data_with_iv(payload + 16,
+								      payload_len - 16,
+								      sess->decoder,
+								      payload,
+								      &dec_data);
 				if (dec_len > 0 && dec_data) {
 					struct evbuffer *output = bufferevent_get_output(sess->user_bev);
 					evbuffer_add(output, dec_data, dec_len);
@@ -1390,6 +1433,13 @@ static void xtcp_cleanup(struct xtcp_session *sess)
 		event_del(sess->reconnect_timer);
 		event_free(sess->reconnect_timer);
 	}
+#ifdef HAVE_NGTCP2
+	if (sess->quic) {
+		quic_ctx_free(sess->quic);
+		sess->quic = NULL;
+	}
+#endif
+
 	if (sess->udp_event) {
 		event_del(sess->udp_event);
 		event_free(sess->udp_event);
@@ -1406,20 +1456,13 @@ static void xtcp_cleanup(struct xtcp_session *sess)
 			close(sess->extra_fds[i]);
 	}
 
-#ifdef HAVE_NGTCP2
-	if (sess->quic) {
-		quic_ctx_free(sess->quic);
-		sess->quic = NULL;
-	}
-#endif
-
 	/* Free encryption coders */
 	if (sess->encoder) {
-		free(sess->encoder);
+		free_encoder(sess->encoder);
 		sess->encoder = NULL;
 	}
 	if (sess->decoder) {
-		free(sess->decoder);
+		free_encoder(sess->decoder);
 		sess->decoder = NULL;
 	}
 

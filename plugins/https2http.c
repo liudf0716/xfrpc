@@ -49,9 +49,17 @@ static int generate_self_signed_cert(SSL_CTX *ctx)
 	X509_gmtime_adj(X509_get_notAfter(x509), 315360000L); /* 10 years */
 	X509_set_pubkey(x509, pkey);
 
-	X509_NAME *name = X509_get_subject_name(x509);
-	X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC, (const unsigned char *)"xfrpc-https2http", -1, -1, 0);
-	X509_set_issuer_name(x509, name);
+	X509_NAME *name = X509_NAME_new();
+	if (!name ||
+	    X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC, (const unsigned char *)"xfrpc-https2http", -1, -1, 0) != 1 ||
+	    X509_set_subject_name(x509, name) != 1 ||
+	    X509_set_issuer_name(x509, name) != 1) {
+		if (name) X509_NAME_free(name);
+		X509_free(x509);
+		EVP_PKEY_free(pkey);
+		return -1;
+	}
+	X509_NAME_free(name);
 
 	if (X509_sign(x509, pkey, EVP_sha256()) <= 0) {
 		X509_free(x509);
@@ -89,7 +97,13 @@ int https2http_init_service(struct proxy_service *ps)
 #endif
 
 	int loaded = 0;
-	if (ps->plugin_crt_path && ps->plugin_key_path) {
+	if (ps->plugin_crt_path || ps->plugin_key_path) {
+		if (!ps->plugin_crt_path || !ps->plugin_key_path) {
+			debug(LOG_ERR, "https2http: [%s] Both crtPath and keyPath must be specified",
+			      ps->proxy_name);
+			SSL_CTX_free(ctx);
+			return -1;
+		}
 		if (SSL_CTX_use_certificate_file(ctx, ps->plugin_crt_path, SSL_FILETYPE_PEM) > 0 &&
 		    SSL_CTX_use_PrivateKey_file(ctx, ps->plugin_key_path, SSL_FILETYPE_PEM) > 0 &&
 		    SSL_CTX_check_private_key(ctx) == 1) {
@@ -129,26 +143,31 @@ void https2http_free_service(struct proxy_service *ps)
 	}
 }
 
+static void drain_evbuffer_to_fd_poll(struct evbuffer *out, int fd)
+{
+	if (fd < 0 || !out)
+		return;
+	while (evbuffer_get_length(out) > 0) {
+		int n = evbuffer_write(out, fd);
+		if (n <= 0) {
+			if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+				struct pollfd pfd = { .fd = fd, .events = POLLOUT };
+				if (poll(&pfd, 1, 50) > 0)
+					continue;
+			}
+			break;
+		}
+	}
+}
+
 void https2http_drain_bridge(struct proxy_client *client)
 {
 	if (!client) return;
 
 	/* 1. Flush any pending ciphertext in bridge_bev to bridge_fd (sp[1]) */
 	if (client->bridge_bev) {
-		int bridge_fd = bufferevent_getfd(client->bridge_bev);
-		struct evbuffer *out = bufferevent_get_output(client->bridge_bev);
-		if (bridge_fd >= 0 && out) {
-			while (evbuffer_get_length(out) > 0) {
-				int n = evbuffer_write(out, bridge_fd);
-				if (n <= 0) {
-					if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-						struct pollfd pfd = { .fd = bridge_fd, .events = POLLOUT };
-						if (poll(&pfd, 1, 50) > 0) continue;
-					}
-					break;
-				}
-			}
-		}
+		drain_evbuffer_to_fd_poll(bufferevent_get_output(client->bridge_bev),
+		                          bufferevent_getfd(client->bridge_bev));
 	}
 
 	/* 2. Read and decrypt ciphertext from sp[0] using OpenSSL */
@@ -183,19 +202,12 @@ void https2http_drain_bridge(struct proxy_client *client)
 
 	/* 5. Flush decrypted plaintext to local backend */
 	if (client->local_proxy_bev) {
-		int local_fd = bufferevent_getfd(client->local_proxy_bev);
-		struct evbuffer *out = bufferevent_get_output(client->local_proxy_bev);
-		if (local_fd >= 0 && out) {
-			while (evbuffer_get_length(out) > 0) {
-				int n = evbuffer_write(out, local_fd);
-				if (n <= 0) {
-					if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-						struct pollfd pfd = { .fd = local_fd, .events = POLLOUT };
-						if (poll(&pfd, 1, 50) > 0) continue;
-					}
-					break;
-				}
-			}
+		SSL *local_ssl = bufferevent_openssl_get_ssl(client->local_proxy_bev);
+		if (local_ssl) {
+			bufferevent_flush(client->local_proxy_bev, EV_WRITE, BEV_FLUSH);
+		} else {
+			drain_evbuffer_to_fd_poll(bufferevent_get_output(client->local_proxy_bev),
+			                          bufferevent_getfd(client->local_proxy_bev));
 		}
 	}
 }
@@ -225,46 +237,111 @@ void https2http_client_cleanup(struct proxy_client *client)
 	}
 }
 
-static char *rewrite_http_host(const char *req, size_t req_len, const char *new_host, size_t *out_len)
+static const char *find_http_header_end(const char *req, size_t req_len)
 {
-	const char *hdr_end = strstr(req, "\r\n\r\n");
-	if (!hdr_end) {
-		return NULL;
+	for (size_t i = 0; i + 4 <= req_len; i++) {
+		if (req[i] == '\0')
+			return NULL;
+		if (memcmp(req + i, "\r\n\r\n", 4) == 0)
+			return req + i;
 	}
-	size_t hdr_len = (hdr_end - req) + 4;
+	return NULL;
+}
 
-	size_t max_buf_len = req_len + strlen(new_host) + 128;
-	char *buf = malloc(max_buf_len);
-	if (!buf) return NULL;
+static int is_nonempty_upgrade_header(const char *line, const char *line_end)
+{
+	if (strncasecmp(line, "Upgrade:", 8) != 0)
+		return 0;
+	const char *uv = line + 8;
+	while (uv < line_end && (*uv == ' ' || *uv == '\t'))
+		uv++;
+	return uv < line_end;
+}
 
-	char *out = buf;
+static int append_host_header(char **out, const char *buf_end, const char *new_host)
+{
+	size_t rem = (size_t)(buf_end - *out);
+	int n = snprintf(*out, rem, "Host: %s\r\n", new_host);
+	if (n < 0 || (size_t)n >= rem)
+		return -1;
+	*out += n;
+	return 0;
+}
+
+static int process_http_header_line(const char *p, const char *line_end,
+				    const char *new_host, char **out,
+				    const char *buf_end, int *host_replaced,
+				    int *has_upgrade)
+{
+	if (strncasecmp(p, "Host:", 5) == 0) {
+		if (*host_replaced)
+			return 0;
+		*host_replaced = 1;
+		return append_host_header(out, buf_end, new_host);
+	}
+	if (strncasecmp(p, "Connection:", 11) == 0)
+		return 0;
+	if (is_nonempty_upgrade_header(p, line_end))
+		*has_upgrade = 1;
+
+	size_t line_len = (size_t)(line_end - p) + 2;
+	if ((size_t)(buf_end - *out) < line_len)
+		return -1;
+	memcpy(*out, p, line_len);
+	*out += line_len;
+	return 0;
+}
+
+static int copy_rewritten_headers(const char *req, const char *hdr_end,
+				  const char *new_host, char **out,
+				  const char *buf_end)
+{
 	const char *p = req;
 	int host_replaced = 0;
+	int has_upgrade = 0;
 
 	while (p < hdr_end) {
 		const char *line_end = strstr(p, "\r\n");
-		if (!line_end || line_end > hdr_end) break;
-
-		if (strncasecmp(p, "Host:", 5) == 0) {
-			if (!host_replaced) {
-				out += sprintf(out, "Host: %s\r\n", new_host);
-				host_replaced = 1;
-			}
-			/* Skip duplicate Host headers to avoid header smuggling & heap growth */
-		} else {
-			size_t line_len = (line_end - p) + 2;
-			memcpy(out, p, line_len);
-			out += line_len;
-		}
+		if (!line_end || line_end > hdr_end)
+			break;
+		if (process_http_header_line(p, line_end, new_host, out, buf_end,
+					     &host_replaced, &has_upgrade) != 0)
+			return -1;
 		p = line_end + 2;
 	}
 
-	if (!host_replaced && new_host && *new_host) {
-		out += sprintf(out, "Host: %s\r\n", new_host);
-	}
+	if (!host_replaced && append_host_header(out, buf_end, new_host) != 0)
+		return -1;
 
-	memcpy(out, "\r\n", 2);
-	out += 2;
+	const char *conn_hdr = has_upgrade ? "Connection: Upgrade\r\n\r\n" : "Connection: close\r\n\r\n";
+	size_t conn_len = strlen(conn_hdr);
+	if ((size_t)(buf_end - *out) < conn_len)
+		return -1;
+	memcpy(*out, conn_hdr, conn_len);
+	*out += conn_len;
+	return 0;
+}
+
+static char *rewrite_http_host(const char *req, size_t req_len, const char *new_host, size_t *out_len)
+{
+	if (!req || !new_host || !*new_host || !out_len)
+		return NULL;
+	const char *hdr_end = find_http_header_end(req, req_len);
+	if (!hdr_end)
+		return NULL;
+
+	size_t hdr_len = (size_t)(hdr_end - req) + 4;
+	size_t max_buf_len = req_len + strlen(new_host) + 128;
+	char *buf = malloc(max_buf_len);
+	if (!buf)
+		return NULL;
+
+	char *out = buf;
+	const char *buf_end = buf + max_buf_len;
+	if (copy_rewritten_headers(req, hdr_end, new_host, &out, buf_end) != 0) {
+		free(buf);
+		return NULL;
+	}
 
 	size_t body_len = req_len - hdr_len;
 	if (body_len > 0) {
@@ -272,8 +349,17 @@ static char *rewrite_http_host(const char *req, size_t req_len, const char *new_
 		out += body_len;
 	}
 
-	*out_len = out - buf;
+	*out_len = (size_t)(out - buf);
 	return buf;
+}
+
+static void https2http_send_bad_request(struct bufferevent *bev, struct evbuffer *src,
+                                        size_t len, struct proxy_client *client)
+{
+	static const char bad[] = "HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+	bufferevent_write(bev, bad, sizeof(bad) - 1);
+	evbuffer_drain(src, len);
+	client->header_rewritten = 1;
 }
 
 void https2http_ssl_read_cb(struct bufferevent *bev, void *ctx)
@@ -297,31 +383,29 @@ void https2http_ssl_read_cb(struct bufferevent *bev, void *ctx)
 			if (len < 65536) {
 				return;
 			}
-			client->header_rewritten = 1;
+			https2http_send_bad_request(bev, src, len, client);
+			return;
 		} else {
 			char *raw = malloc(len + 1);
 			if (!raw) return;
 			evbuffer_copyout(src, raw, len);
 			raw[len] = '\0';
 
-			if (memchr(raw, '\0', len) != NULL) {
-				free(raw);
-				client->header_rewritten = 1;
-			} else {
-				size_t rewritten_len = 0;
-				char *rewritten = rewrite_http_host(raw, len, new_host, &rewritten_len);
-				free(raw);
+			size_t rewritten_len = 0;
+			char *rewritten = rewrite_http_host(raw, len, new_host, &rewritten_len);
+			free(raw);
 
-				if (rewritten) {
-					evbuffer_drain(src, len);
-					bufferevent_write(client->local_proxy_bev, rewritten, rewritten_len);
-					free(rewritten);
-					client->header_rewritten = 1;
-					debug(LOG_DEBUG, "https2http: HTTP Host rewritten to [%s]", new_host);
-					return;
-				}
+			if (rewritten) {
+				evbuffer_drain(src, len);
+				bufferevent_write(client->local_proxy_bev, rewritten, rewritten_len);
+				free(rewritten);
 				client->header_rewritten = 1;
+				debug(LOG_DEBUG, "https2http: HTTP Host rewritten to [%s]", new_host);
+				return;
 			}
+			/* Malformed header (e.g. embedded NUL) - reject instead of forwarding unrewritten */
+			https2http_send_bad_request(bev, src, len, client);
+			return;
 		}
 	}
 
@@ -418,21 +502,26 @@ void https2http_ssl_event_cb(struct bufferevent *bev, short what, void *ctx)
 			}
 		}
 		if (client->local_proxy_bev) {
+			SSL *local_ssl = bufferevent_openssl_get_ssl(client->local_proxy_bev);
 			int local_fd = bufferevent_getfd(client->local_proxy_bev);
-			if (local_fd >= 0) {
-				struct evbuffer *out = bufferevent_get_output(client->local_proxy_bev);
-				if (out) {
-					while (evbuffer_get_length(out) > 0) {
-						int n = evbuffer_write(out, local_fd);
-						if (n <= 0) {
-							if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-								struct pollfd pfd = { .fd = local_fd, .events = POLLOUT };
-								if (poll(&pfd, 1, 50) > 0) continue;
-							}
-							break;
-						}
+			struct evbuffer *out = bufferevent_get_output(client->local_proxy_bev);
+			if (local_ssl) {
+				bufferevent_flush(client->local_proxy_bev, EV_WRITE, BEV_FLUSH);
+				if (out && evbuffer_get_length(out) > 0) {
+					debug(LOG_INFO, "Stream %u: https2https EOF, %zu bytes pending in local TLS out buffer, deferring close",
+					      client->stream_id, evbuffer_get_length(out));
+					client->pending_shutdown_wr = 1;
+				} else {
+					if (SSL_is_init_finished(local_ssl)) {
+						SSL_shutdown(local_ssl);
 					}
+					if (local_fd >= 0) {
+						shutdown(local_fd, SHUT_WR);
+					}
+					client->pending_shutdown_wr = 0;
 				}
+			} else if (local_fd >= 0) {
+				drain_evbuffer_to_fd_poll(out, local_fd);
 				if (out && evbuffer_get_length(out) > 0) {
 					debug(LOG_INFO, "Stream %u: https2http EOF, %zu bytes pending in local out buffer, deferring shutdown",
 					      client->stream_id, evbuffer_get_length(out));
@@ -440,12 +529,7 @@ void https2http_ssl_event_cb(struct bufferevent *bev, short what, void *ctx)
 				} else {
 					debug(LOG_INFO, "Stream %u: https2http EOF, shutting down local write (fd=%d)",
 					      client->stream_id, local_fd);
-					if (client->ps && client->ps->plugin &&
-					    strcmp(client->ps->plugin, "https2https") == 0) {
-						bufferevent_flush(client->local_proxy_bev, EV_WRITE, BEV_FINISHED);
-					} else {
-						shutdown(local_fd, SHUT_WR);
-					}
+					shutdown(local_fd, SHUT_WR);
 					client->pending_shutdown_wr = 0;
 				}
 			}
@@ -464,6 +548,29 @@ void https2http_ssl_event_cb(struct bufferevent *bev, short what, void *ctx)
 	}
 }
 
+static int https2http_tmux_write_evbuf(struct proxy_client *client, struct evbuffer *src, int stash_pending)
+{
+	while (evbuffer_get_length(src) > 0) {
+		int written = tmux_stream_write(client->ctl_bev, src, &client->stream);
+		if (written < 0)
+			return written;
+		if (written == 0) {
+			if (stash_pending) {
+				if (!client->enc_pending)
+					client->enc_pending = evbuffer_new();
+				if (client->enc_pending)
+					evbuffer_add_buffer(client->enc_pending, src);
+			}
+			if (client->bridge_bev)
+				bufferevent_disable(client->bridge_bev, EV_READ);
+			if (client->local_proxy_bev)
+				bufferevent_disable(client->local_proxy_bev, EV_READ);
+			return 1;
+		}
+	}
+	return 0;
+}
+
 int https2http_bridge_drain(struct proxy_client *client)
 {
 	if (!client || !client->ctl_bev) return 0;
@@ -476,22 +583,10 @@ int https2http_bridge_drain(struct proxy_client *client)
 		/* Flush any previously-encrypted data stashed due to window exhaustion */
 		if (client->enc_pending && evbuffer_get_length(client->enc_pending) > 0) {
 			if (!c_conf->tcp_mux) {
-				struct evbuffer *dst = bufferevent_get_output(client->ctl_bev);
-				evbuffer_add_buffer(dst, client->enc_pending);
+				evbuffer_add_buffer(bufferevent_get_output(client->ctl_bev), client->enc_pending);
 			} else {
-				while (evbuffer_get_length(client->enc_pending) > 0) {
-					int written = tmux_stream_write(client->ctl_bev, client->enc_pending, &client->stream);
-					if (written < 0) {
-						return written;
-					}
-					if (written == 0) {
-						if (client->bridge_bev)
-							bufferevent_disable(client->bridge_bev, EV_READ);
-						if (client->local_proxy_bev)
-							bufferevent_disable(client->local_proxy_bev, EV_READ);
-						return 1;
-					}
-				}
+				int rc = https2http_tmux_write_evbuf(client, client->enc_pending, 0);
+				if (rc != 0) return rc;
 			}
 		}
 
@@ -502,63 +597,24 @@ int https2http_bridge_drain(struct proxy_client *client)
 		if (!processed) return -1;
 		proxy_crypto_encode_evbuffer(client, bridge_in, processed);
 
+		int rc = 0;
 		if (!c_conf->tcp_mux) {
-			struct evbuffer *dst = bufferevent_get_output(client->ctl_bev);
-			evbuffer_add_buffer(dst, processed);
-			evbuffer_free(processed);
-			return 0;
-		}
-
-		while (evbuffer_get_length(processed) > 0) {
-			int written = tmux_stream_write(client->ctl_bev, processed, &client->stream);
-			if (written < 0) {
-				evbuffer_free(processed);
-				return written;
-			}
-			if (written == 0) {
-				if (!client->enc_pending)
-					client->enc_pending = evbuffer_new();
-				if (client->enc_pending) {
-					evbuffer_add_buffer(client->enc_pending, processed);
-				}
-				evbuffer_free(processed);
-				if (client->bridge_bev)
-					bufferevent_disable(client->bridge_bev, EV_READ);
-				if (client->local_proxy_bev)
-					bufferevent_disable(client->local_proxy_bev, EV_READ);
-				return 1;
-			}
+			evbuffer_add_buffer(bufferevent_get_output(client->ctl_bev), processed);
+		} else {
+			rc = https2http_tmux_write_evbuf(client, processed, 1);
 		}
 		evbuffer_free(processed);
-		return 0;
+		return rc;
 	}
 
 	/* Plain path (no frp crypto/compression) */
+	if (!bridge_in || evbuffer_get_length(bridge_in) == 0)
+		return 0;
 	if (!c_conf->tcp_mux) {
-		if (bridge_in && evbuffer_get_length(bridge_in) > 0) {
-			struct evbuffer *dst = bufferevent_get_output(client->ctl_bev);
-			evbuffer_add_buffer(dst, bridge_in);
-		}
+		evbuffer_add_buffer(bufferevent_get_output(client->ctl_bev), bridge_in);
 		return 0;
 	}
-
-	if (bridge_in) {
-		while (evbuffer_get_length(bridge_in) > 0) {
-			int written = tmux_stream_write(client->ctl_bev, bridge_in, &client->stream);
-			if (written < 0) {
-				return written;
-			}
-			if (written == 0) {
-				if (client->bridge_bev)
-					bufferevent_disable(client->bridge_bev, EV_READ);
-				if (client->local_proxy_bev)
-					bufferevent_disable(client->local_proxy_bev, EV_READ);
-				return 1;
-			}
-		}
-	}
-
-	return 0;
+	return https2http_tmux_write_evbuf(client, bridge_in, 0);
 }
 
 int https2http_try_finish_close(struct proxy_client *client)

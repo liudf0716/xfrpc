@@ -93,7 +93,8 @@ RUN echo '#!/bin/sh' > /usr/local/bin/start.sh && \
     echo "server_port = \${SERVER_PORT:-7000}" >> /usr/local/bin/start.sh && \
     echo "token = \${TOKEN:-12345678}" >> /usr/local/bin/start.sh && \
     echo '[drl]' >> /usr/local/bin/start.sh && \
-    echo 'type = iod' >> /usr/local/bin/start.sh && \
+    echo 'type = tcp' >> /usr/local/bin/start.sh && \
+    echo "local_ip = \${DRL_ADDRESS:-127.0.0.1}" >> /usr/local/bin/start.sh && \
     echo "local_port = \${DRL_LOCAL_PORT:-12321}" >> /usr/local/bin/start.sh && \
     echo "remote_port = \${DRL_REMOTE_PORT:-12321}" >> /usr/local/bin/start.sh && \
     echo '[ccl]' >> /usr/local/bin/start.sh && \

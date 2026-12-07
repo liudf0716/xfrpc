@@ -1324,7 +1324,8 @@ static int parse_json_string_array(struct json_object *jobj, const char *key,
 				   char ***out_arr, int *out_count)
 {
 	struct json_object *jarr = NULL;
-	if (!json_object_object_get_ex(jobj, key, &jarr) || !jarr) {
+	if (!json_object_object_get_ex(jobj, key, &jarr) || !jarr ||
+	    !json_object_is_type(jarr, json_type_array)) {
 		*out_arr = NULL;
 		*out_count = 0;
 		return 0;
@@ -1343,19 +1344,30 @@ static int parse_json_string_array(struct json_object *jobj, const char *key,
 	char **arr = calloc(count, sizeof(char *));
 	if (!arr) return -1;
 
-	int out_idx = 0;
+	int actual = 0;
 	for (int i = 0; i < count; i++) {
 		struct json_object *item = json_object_array_get_idx(jarr, i);
-		const char *str = item ? json_object_get_string(item) : NULL;
+		const char *str = (item && json_object_is_type(item, json_type_string)) ?
+				  json_object_get_string(item) : NULL;
 		if (str) {
-			arr[out_idx] = strdup(str);
-			if (arr[out_idx])
-				out_idx++;
+			char *dup = strdup(str);
+			if (!dup) {
+				for (int j = 0; j < actual; j++)
+					free(arr[j]);
+				free(arr);
+				return -1;
+			}
+			arr[actual++] = dup;
 		}
 	}
 
+	if (actual == 0) {
+		free(arr);
+		arr = NULL;
+	}
+
 	*out_arr = arr;
-	*out_count = out_idx;
+	*out_count = actual;
 	return 0;
 }
 
@@ -1412,7 +1424,8 @@ struct nathole_resp_msg *nathole_resp_unmarshal(const char *json_str)
 
 		/* candidate_ports array */
 		struct json_object *jports = NULL;
-		if (json_object_object_get_ex(jbeh, "candidate_ports", &jports) && jports) {
+		if (json_object_object_get_ex(jbeh, "candidate_ports", &jports) &&
+		    jports && json_object_is_type(jports, json_type_array)) {
 			int pc = json_object_array_length(jports);
 			if (pc > MAX_PARSED_ADDRS)
 				pc = MAX_PARSED_ADDRS;
@@ -1420,17 +1433,24 @@ struct nathole_resp_msg *nathole_resp_unmarshal(const char *json_str)
 				resp->candidate_ports_from = calloc(pc, sizeof(int));
 				resp->candidate_ports_to = calloc(pc, sizeof(int));
 				if (resp->candidate_ports_from && resp->candidate_ports_to) {
+					int actual = 0;
 					for (int i = 0; i < pc; i++) {
 						struct json_object *pr = json_object_array_get_idx(jports, i);
 						struct json_object *jfrom, *jto;
 						if (pr &&
 						    json_object_object_get_ex(pr, "from", &jfrom) &&
 						    json_object_object_get_ex(pr, "to", &jto)) {
-							resp->candidate_ports_from[i] = json_object_get_int(jfrom);
-							resp->candidate_ports_to[i] = json_object_get_int(jto);
+							resp->candidate_ports_from[actual] = json_object_get_int(jfrom);
+							resp->candidate_ports_to[actual] = json_object_get_int(jto);
+							actual++;
 						}
 					}
-					resp->candidate_ports_count = pc;
+					resp->candidate_ports_count = actual;
+				} else {
+					free(resp->candidate_ports_from);
+					free(resp->candidate_ports_to);
+					resp->candidate_ports_from = NULL;
+					resp->candidate_ports_to = NULL;
 				}
 			}
 		}

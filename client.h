@@ -47,6 +47,7 @@ enum socks5_state {
 	SOCKS5_HANDSHAKE,
 	SOCKS5_CONNECT,
 	SOCKS5_ESTABLISHED,
+	SOCKS5_CLOSED,
 };
 
 enum xdpi_state {

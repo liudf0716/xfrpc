@@ -48,5 +48,6 @@ int xtcp_client_handle_nat_hole_resp(const char *json_str);
  * @brief Cleanup all XTCP client sessions (call on shutdown)
  */
 void cleanup_xtcp_clients(void);
+int xtcp_client_selftest_raw_udp_relay(void);
 
 #endif /* XFRPC_XTCP_CLIENT_H */

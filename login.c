@@ -66,7 +66,7 @@ void init_login()
 {
 	// Initialize login structure
 	if (!c_login) {
-		c_login = calloc(sizeof(struct login), 1);
+		c_login = calloc(1, sizeof(struct login));
 		if (!c_login) {
 			debug(LOG_ERR, "Failed to allocate memory for login structure");
 			exit(1);
@@ -110,24 +110,22 @@ void init_login()
 	c_login->privilege_key = NULL;
 	c_login->logged = 0;
 
-	// Get network interface information
+	// Get network interface information (fall back on loopback-only hosts)
 	char ifname[16] = {0};
-	if (get_net_ifname(ifname, sizeof(ifname)) != 0) {
-		debug(LOG_ERR, "Failed to get network interface name");
-		exit(1);
-	}
-
-	// Check if device is a router
-	if (strcmp(ifname, "br-lan") == 0 || strcmp(ifname, "br0") == 0) {
-		c_conf->is_router = 1;
-		debug(LOG_DEBUG, "Device identified as router");
-	}
-
-	// Get MAC address
 	char if_mac[64] = {0};
-	if (get_net_mac(ifname, if_mac, sizeof(if_mac)) != 0) {
-		debug(LOG_ERR, "Failed to get MAC address for interface %s", ifname);
-		exit(1);
+	if (get_net_ifname(ifname, sizeof(ifname)) == 0) {
+		// Check if device is a router
+		if (strcmp(ifname, "br-lan") == 0 || strcmp(ifname, "br0") == 0) {
+			c_conf->is_router = 1;
+			debug(LOG_DEBUG, "Device identified as router");
+		}
+		if (get_net_mac(ifname, if_mac, sizeof(if_mac)) != 0) {
+			debug(LOG_WARNING, "Failed to get MAC address for %s, using fallback run_id", ifname);
+			snprintf(if_mac, sizeof(if_mac), "000000000000");
+		}
+	} else {
+		debug(LOG_WARNING, "No non-loopback network interface found, using fallback run_id");
+		snprintf(if_mac, sizeof(if_mac), "000000000000");
 	}
 
 	c_login->run_id = strdup(if_mac);

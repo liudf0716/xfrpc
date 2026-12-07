@@ -179,6 +179,8 @@ struct visitor_session {
 	enum visitor_sess_state  state;
 	int                      tls_done;   /* TLS already wrapped */
 	int                      is_sudp;
+	int                      owns_client; /* 1 when non-mux SUDP detached proxy_client */
+	int                      closing;     /* 1 when draining remaining output before free */
 };
 
 static void visitor_session_free(struct visitor_session *sess)
@@ -186,6 +188,15 @@ static void visitor_session_free(struct visitor_session *sess)
 	if (!sess) return;
 	if (sess->vi && sess->vi->sudp_sess == sess)
 		sess->vi->sudp_sess = NULL;
+	if (sess->owns_client && sess->client) {
+		struct proxy_client *sc = sess->client;
+		if (sc->encrypt_ctx) crypto_ctx_free(sc->encrypt_ctx);
+		if (sc->decrypt_ctx) crypto_ctx_free(sc->decrypt_ctx);
+		if (sc->udp_rx_buf) evbuffer_free(sc->udp_rx_buf);
+		if (sc->decomp_buf) evbuffer_free(sc->decomp_buf);
+		free(sc);
+		sess->client = NULL;
+	}
 	if (sess->sudp_pair_bev) bufferevent_free(sess->sudp_pair_bev);
 	if (sess->user_bev) bufferevent_free(sess->user_bev);
 	if (sess->frps_bev) bufferevent_free(sess->frps_bev);
@@ -195,22 +206,42 @@ static void visitor_session_free(struct visitor_session *sess)
 
 /* ---- tunnel forwarding callbacks ---- */
 
-static void tunnel_user_recv_cb(struct bufferevent *bev, void *ctx)
+static void tunnel_relay_cb(struct bufferevent *bev, void *ctx)
 {
-	struct bufferevent *dst = (struct bufferevent *)ctx;
+	struct visitor_session *sess = (struct visitor_session *)ctx;
+	if (!sess) return;
+	struct bufferevent *dst = (bev == sess->user_bev) ? sess->frps_bev : sess->user_bev;
 	if (!dst) return;
 	struct evbuffer *src = bufferevent_get_input(bev);
 	struct evbuffer *out = bufferevent_get_output(dst);
-	evbuffer_add_buffer(out, src);
+	if (evbuffer_get_length(src) > 0)
+		evbuffer_add_buffer(out, src);
 }
 
-static void tunnel_frps_recv_cb(struct bufferevent *bev, void *ctx)
+static void visitor_close_session(struct visitor_session *sess)
 {
-	struct bufferevent *dst = (struct bufferevent *)ctx;
-	if (!dst) return;
-	struct evbuffer *src = bufferevent_get_input(bev);
-	struct evbuffer *out = bufferevent_get_output(dst);
-	evbuffer_add_buffer(out, src);
+	if (!sess) return;
+	if (sess->client && !sess->owns_client) {
+		struct proxy_client *pc = sess->client;
+		if (pc->ctl_bev == sess->frps_bev)
+			pc->ctl_bev = NULL;
+		pc->visitor_ctx = NULL; /* prevent double free via free_proxy_client */
+		pc->local_proxy_bev = NULL; /* user_bev freed by visitor_session_free */
+		del_proxy_client_by_stream_id(pc->stream_id);
+		sess->client = NULL;
+	}
+	visitor_session_free(sess);
+}
+
+static void tunnel_drain_write_cb(struct bufferevent *bev, void *ctx)
+{
+	struct visitor_session *sess = (struct visitor_session *)ctx;
+	if (!sess) return;
+	if (evbuffer_get_length(bufferevent_get_output(bev)) == 0) {
+		debug(LOG_DEBUG, "Visitor [%s]: drained output before close",
+			sess->conf->visitor_name);
+		visitor_close_session(sess);
+	}
 }
 
 static void tunnel_event_cb(struct bufferevent *bev, short what, void *ctx)
@@ -219,18 +250,26 @@ static void tunnel_event_cb(struct bufferevent *bev, short what, void *ctx)
 	if (!sess) return;
 
 	if (what & (BEV_EVENT_EOF | BEV_EVENT_ERROR)) {
+		struct bufferevent *other = (bev == sess->user_bev)
+					    ? sess->frps_bev : sess->user_bev;
+		if ((what & BEV_EVENT_EOF) && !sess->closing && other) {
+			struct evbuffer *src = bufferevent_get_input(bev);
+			struct evbuffer *dst = bufferevent_get_output(other);
+			if (src && dst && evbuffer_get_length(src) > 0)
+				evbuffer_add_buffer(dst, src);
+			if (dst && evbuffer_get_length(dst) > 0) {
+				sess->closing = 1;
+				bufferevent_disable(bev, EV_READ);
+				bufferevent_disable(other, EV_READ);
+				bufferevent_setcb(other, NULL, tunnel_drain_write_cb,
+						  tunnel_event_cb, sess);
+				bufferevent_enable(other, EV_WRITE);
+				return;
+			}
+		}
 		debug(LOG_DEBUG, "Visitor [%s]: tunnel side closed",
 			sess->conf->visitor_name);
-		if (sess->client) {
-			struct proxy_client *pc = sess->client;
-			if (pc->ctl_bev == sess->frps_bev)
-				pc->ctl_bev = NULL;
-			pc->visitor_ctx = NULL; /* prevent double free via free_proxy_client */
-			pc->local_proxy_bev = NULL; /* user_bev freed by visitor_session_free */
-			del_proxy_client_by_stream_id(pc->stream_id);
-			sess->client = NULL;
-		}
-		visitor_session_free(sess);
+		visitor_close_session(sess);
 	}
 }
 
@@ -287,7 +326,7 @@ static void visitor_frps_recv_cb(struct bufferevent *bev, void *ctx)
 
 		uint64_t data_len = msg_ntoh(resp_hdr.length);
 		if (data_len > 65536) {
-			debug(LOG_ERR, "Visitor [%s]: response frame too large (%llu)",
+			debug(LOG_ERR, "Visitor [%s]: NewVisitorConnResp too large (%llu)",
 				sess->conf->visitor_name, (unsigned long long)data_len);
 			visitor_session_free(sess);
 			return;
@@ -296,7 +335,7 @@ static void visitor_frps_recv_cb(struct bufferevent *bev, void *ctx)
 
 		if (len < frame_total) return;
 
-		/* Pull the full frame */
+		/* Pull the full frame (+1 for NUL terminator) */
 		char *frame = malloc(frame_total + 1);
 		if (!frame) {
 			visitor_session_free(sess);
@@ -324,22 +363,21 @@ static void visitor_frps_recv_cb(struct bufferevent *bev, void *ctx)
 		sess->state = VSESS_TUNNEL;
 
 		/* Now set up bidirectional forwarding:
-		 *   user → frps: tunnel_user_recv_cb
-		 *   frps → user: tunnel_frps_recv_cb
+		 *   user <-> frps via tunnel_relay_cb(ctx = sess)
 		 */
-		bufferevent_setcb(sess->user_bev, tunnel_user_recv_cb, NULL,
+		bufferevent_setcb(sess->user_bev, tunnel_relay_cb, NULL,
 			tunnel_event_cb, sess);
-		bufferevent_setcb(sess->frps_bev, tunnel_frps_recv_cb, NULL,
+		bufferevent_setcb(sess->frps_bev, tunnel_relay_cb, NULL,
 			tunnel_event_cb, sess);
 		bufferevent_enable(sess->user_bev, EV_READ | EV_WRITE);
 		bufferevent_enable(sess->frps_bev, EV_READ | EV_WRITE);
 
-		/* If there's any remaining data in frps input, forward it to user */
-		size_t remain = evbuffer_get_length(bufferevent_get_input(sess->frps_bev));
-		if (remain > 0) {
-			struct evbuffer *src = bufferevent_get_input(sess->frps_bev);
-			struct evbuffer *dst = bufferevent_get_output(sess->user_bev);
-			evbuffer_add_buffer(dst, src);
+		/* Drain any data already buffered on either side before VSESS_TUNNEL */
+		if (evbuffer_get_length(bufferevent_get_input(sess->frps_bev)) > 0) {
+			tunnel_relay_cb(sess->frps_bev, sess);
+		}
+		if (evbuffer_get_length(bufferevent_get_input(sess->user_bev)) > 0) {
+			tunnel_relay_cb(sess->user_bev, sess);
 		}
 		if (sess->is_sudp && sess->vi && sess->vi->sudp_pending && sess->sudp_pair_bev) {
 			size_t plen = evbuffer_get_length(sess->vi->sudp_pending);
@@ -703,6 +741,24 @@ static void visitor_accept_cb(struct evconnlistener *listener,
 	visitor_start_session(base, vi, user_bev, NULL, 0);
 }
 
+static void visitor_init_sudp_crypto(struct visitor_session *sess,
+				     struct proxy_client *c,
+				     const struct common_conf *c_conf)
+{
+	if (!sess || !c || !c_conf)
+		return;
+	c->use_encryption = sess->conf->use_encryption;
+	c->use_compression = sess->conf->use_compression;
+	if (c->use_encryption) {
+		const char *tok = c_conf->auth_token ? c_conf->auth_token : "";
+		uint8_t key[16];
+		if (crypto_derive_key(tok, key) == 0) {
+			c->encrypt_ctx = crypto_ctx_new_writer(key);
+			c->decrypt_ctx = crypto_ctx_new_reader(key);
+		}
+	}
+}
+
 static void visitor_start_session(struct event_base *base,
 	struct visitor_instance *vi, struct bufferevent *user_bev,
 	struct bufferevent *sudp_pair_bev, int is_sudp)
@@ -732,35 +788,26 @@ static void visitor_start_session(struct event_base *base,
 	}
 	bufferevent_enable(sess->user_bev, EV_READ | EV_WRITE);
 
-	/* Use control connection's tmux to send NewVisitorConn (same as frpc) */
-	struct proxy_client *client = new_proxy_client();
-	if (!client) {
-		debug(LOG_ERR, "Visitor [%s]: failed to create proxy client",
-			vi->conf->visitor_name);
-		visitor_session_free(sess);
-		return;
-	}
-
-	client->base = base;
-	client->ctl_bev = get_main_control()->connect_bev;
-	client->local_proxy_bev = NULL; /* Defer binding until handshake OK */
-	client->visitor_ctx = sess;
-	sess->client = client; /* reverse link for data forwarding */
-
-	if (is_sudp) {
-		client->use_encryption = sess->conf->use_encryption;
-		client->use_compression = sess->conf->use_compression;
-		if (client->use_encryption) {
-			const char *tok = c_conf->auth_token ? c_conf->auth_token : "";
-			uint8_t key[16];
-			if (crypto_derive_key(tok, key) == 0) {
-				client->encrypt_ctx = crypto_ctx_new_writer(key);
-				client->decrypt_ctx = crypto_ctx_new_reader(key);
-			}
+	if (c_conf && c_conf->tcp_mux) {
+		/* Use control connection's tmux to send NewVisitorConn (same as frpc) */
+		struct proxy_client *client = new_proxy_client();
+		if (!client) {
+			debug(LOG_ERR, "Visitor [%s]: failed to create proxy client",
+				vi->conf->visitor_name);
+			visitor_session_free(sess);
+			return;
 		}
-	}
 
-	if (c_conf->tcp_mux) {
+		client->base = base;
+		client->ctl_bev = get_main_control()->connect_bev;
+		client->local_proxy_bev = NULL; /* Defer binding until handshake OK */
+		client->visitor_ctx = sess;
+		sess->client = client; /* reverse link for data forwarding */
+
+		if (is_sudp) {
+			visitor_init_sudp_crypto(sess, client, c_conf);
+		}
+
 		/* Send WINDOW_UPDATE + NewVisitorConn through tmux stream */
 		debug(LOG_DEBUG, "Visitor [%s]: using tmux stream_id=%d",
 			vi->conf->visitor_name, client->stream_id);
@@ -784,7 +831,7 @@ static void visitor_start_session(struct event_base *base,
 
 		struct json_object *jreq = json_object_new_object();
 		json_object_object_add(jreq, "run_id",
-			json_object_new_string(lg->run_id ? lg->run_id : ""));
+			json_object_new_string((lg && lg->run_id) ? lg->run_id : ""));
 		json_object_object_add(jreq, "proxy_name",
 			json_object_new_string(sess->conf->server_name));
 		json_object_object_add(jreq, "sign_key",
@@ -823,9 +870,16 @@ static void visitor_start_session(struct event_base *base,
 		debug(LOG_DEBUG, "Visitor [%s]: using direct (non-mux) connection",
 			vi->conf->visitor_name);
 
-		/* Remove unused proxy_client from global hash tables */
-		del_proxy_client_by_stream_id(client->stream_id);
-		sess->client = NULL;
+		if (is_sudp) {
+			struct proxy_client *sc = calloc(1, sizeof(struct proxy_client));
+			if (!sc) {
+				visitor_session_free(sess);
+				return;
+			}
+			visitor_init_sudp_crypto(sess, sc, c_conf);
+			sess->client = sc;
+			sess->owns_client = 1;
+		}
 
 		/* Build NewVisitorConn JSON */
 		struct login *lg = get_common_login_config();
@@ -840,7 +894,7 @@ static void visitor_start_session(struct event_base *base,
 
 		struct json_object *jreq = json_object_new_object();
 		json_object_object_add(jreq, "run_id",
-			json_object_new_string(lg->run_id ? lg->run_id : ""));
+			json_object_new_string((lg && lg->run_id) ? lg->run_id : ""));
 		json_object_object_add(jreq, "proxy_name",
 			json_object_new_string(sess->conf->server_name));
 		json_object_object_add(jreq, "sign_key",
@@ -1081,6 +1135,22 @@ void free_all_visitor_instances(void)
 		}
 		if (vi->sudp_pending) {
 			evbuffer_free(vi->sudp_pending);
+		}
+		if (vi->sudp_sess) {
+			struct visitor_session *sess = vi->sudp_sess;
+			vi->sudp_sess = NULL;
+			if (sess->owns_client) {
+				visitor_session_free(sess);
+			} else if (sess->client) {
+				struct proxy_client *pc = sess->client;
+				pc->visitor_ctx = NULL;
+				pc->local_proxy_bev = NULL;
+				del_proxy_client_by_stream_id(pc->stream_id);
+				sess->client = NULL;
+				visitor_session_free(sess);
+			} else {
+				visitor_session_free(sess);
+			}
 		}
 		HASH_DEL(all_visitors, vi);
 		free(vi);

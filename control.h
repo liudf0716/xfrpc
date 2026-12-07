@@ -61,6 +61,7 @@ int prepare_message(const enum msg_type type, const char *msg,
                     size_t *total_len);
 
 void control_process(struct proxy_client *client);
+void control_set_logged_in_for_test(int logged_in);
 
 /**
  * @brief Hot-reload configuration (called on SIGHUP).

@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <assert.h>
+#include <limits.h>
 #include <time.h>
 #include <syslog.h>
 #include "ssl_compat.h"
@@ -46,7 +47,7 @@ static struct frp_coder *main_decoder = NULL;
  * @brief Frees all resources associated with a frp_coder structure
  *
  * This helper function safely deallocates the memory used by a frp_coder
- * structure and its members (salt, token, and cipher_ctx).
+ * structure and its members (cipher_ctx, salt, and token).
  *
  * @param coder Pointer to the frp_coder structure to be freed
  */
@@ -92,9 +93,8 @@ static void free_all_frp_coders(void)
 /**
  * @brief Cleans up all encryption/decryption resources
  *
- * This function performs complete cleanup of all crypto-related resources:
- * - Frees the main encoder and decoder
- * - Releases the encryption and decryption contexts
+ * This function performs complete cleanup of all crypto-related resources,
+ * including the main encoder and decoder and their per-coder cipher contexts.
  * Should be called before program termination.
  */
 void free_crypto_resources(void)
@@ -127,7 +127,7 @@ size_t get_block_size()
  */
 struct frp_coder *new_coder(const char *token, const char *salt)
 {
-	struct frp_coder *enc = calloc(sizeof(struct frp_coder), 1);
+	struct frp_coder *enc = calloc(1, sizeof(struct frp_coder));
 	if (!enc) return NULL;
 
 	enc->token = token ? strdup(token) : strdup("");
@@ -161,15 +161,16 @@ struct frp_coder *clone_coder(const struct frp_coder *coder)
 {
 	if (!coder) return NULL;
 
-	struct frp_coder *enc = calloc(sizeof(struct frp_coder), 1);
+	struct frp_coder *enc = calloc(1, sizeof(struct frp_coder));
 	if (!enc) return NULL;
 
 	memcpy(enc, coder, sizeof(*coder));
-	enc->token = strdup(coder->token);
-	enc->salt = strdup(coder->salt);
+	enc->cipher_ctx = NULL;
+	enc->token = coder->token ? strdup(coder->token) : NULL;
+	enc->salt = coder->salt ? strdup(coder->salt) : NULL;
 	enc->iv_sent = 0;  /* fresh clone has not sent IV yet */
 
-	if (!enc->token || !enc->salt) {
+	if ((coder->token && !enc->token) || (coder->salt && !enc->salt)) {
 		free_frp_coder(enc);
 		return NULL;
 	}
@@ -356,153 +357,135 @@ unsigned char *encrypt_iv(unsigned char *iv_buf, size_t iv_len)
  * @param ret Address where the pointer to encrypted data will be stored
  * @return The length of the encrypted data, or 0 if encryption fails
  */
-size_t encrypt_data(const uint8_t *src_data, size_t srclen, 
-				   struct frp_coder *encoder, uint8_t **ret)
+static EVP_CIPHER_CTX *ensure_cipher_ctx(struct frp_coder *coder,
+					 const uint8_t *iv, int encrypt)
 {
-	int outlen = 0, tmplen = 0;
-	uint8_t *outbuf = NULL;
-	EVP_CIPHER_CTX *ctx = NULL;
-	
-	// Input validation
-	if (!src_data || !encoder || !ret) {
-		debug(LOG_ERR, "Invalid input parameters");
-		return 0;
-	}
-
-	// Allocate output buffer
-	outbuf = calloc(srclen + 1, 1);
-	if (!outbuf) {
-		debug(LOG_ERR, "Failed to allocate output buffer");
-		return 0;
-	}
-	*ret = outbuf;
-
-	// Initialize or reuse per-coder encryption context
-	ctx = (EVP_CIPHER_CTX *)encoder->cipher_ctx;
+	int init_needed = (iv != NULL);
+	EVP_CIPHER_CTX *ctx = (EVP_CIPHER_CTX *)coder->cipher_ctx;
 	if (!ctx) {
 		ctx = EVP_CIPHER_CTX_new();
 		if (!ctx) {
 			debug(LOG_ERR, "Failed to create cipher context");
-			free(outbuf);
-			*ret = NULL;
-			return 0;
+			return NULL;
 		}
-		if (!EVP_EncryptInit_ex(ctx, EVP_aes_128_cfb(), NULL,
-					encoder->key, encoder->iv)) {
-			debug(LOG_ERR, "EVP_EncryptInit_ex error!");
-			EVP_CIPHER_CTX_free(ctx);
-			free(outbuf);
-			*ret = NULL;
-			return 0;
-		}
-		encoder->cipher_ctx = ctx;
+		coder->cipher_ctx = ctx;
+		init_needed = 1;
 	}
+	if (!init_needed)
+		return ctx;
 
-	// Perform encryption
-	if (!EVP_EncryptUpdate(ctx, outbuf, &tmplen, src_data, srclen)) {
-		debug(LOG_ERR, "EVP_EncryptUpdate error!");
-		free(outbuf);
-		*ret = NULL;
-		return 0;
+	const uint8_t *use_iv = iv ? iv : coder->iv;
+	int init_ok = encrypt ?
+		EVP_EncryptInit_ex(ctx, EVP_aes_128_cfb(),
+				   NULL, coder->key, use_iv) :
+		EVP_DecryptInit_ex(ctx, EVP_aes_128_cfb(),
+				   NULL, coder->key, use_iv);
+	if (!init_ok) {
+		debug(LOG_ERR, "EVP cipher init error!");
+		EVP_CIPHER_CTX_free(ctx);
+		coder->cipher_ctx = NULL;
+		return NULL;
 	}
-	outlen = tmplen;
-
-	if (!EVP_EncryptFinal_ex(ctx, outbuf + outlen, &tmplen)) {
-		debug(LOG_ERR, "EVP_EncryptFinal_ex error!");
-		free(outbuf);
-		*ret = NULL;
-		return 0;
-	}
-	outlen += tmplen;
-
-	return outlen;
+	return ctx;
 }
 
-/**
- * @brief Decrypts data using AES-128-CFB cipher
- *
- * This function decrypts data that was encrypted using AES-128-CFB cipher mode.
- * It uses a persistent EVP_CIPHER_CTX context (dec_ctx) for better performance
- * across multiple calls.
- *
- * @param enc_data Pointer to the encrypted data buffer
- * @param enclen Length of the encrypted data
- * @param decoder Pointer to the frp_coder structure containing key and IV
- * @param ret Address where the pointer to decrypted data will be stored
- * @return The length of the decrypted data, or 0 if decryption fails
- */
-size_t decrypt_data(const uint8_t *enc_data, size_t enclen, 
-				   struct frp_coder *decoder, uint8_t **ret)
+static int run_cipher_update_final(EVP_CIPHER_CTX *ctx, int encrypt,
+				   const uint8_t *in, size_t inlen,
+				   uint8_t *outbuf, int *outlen)
 {
-	int outlen = 0, tmplen = 0;
-	uint8_t *outbuf = NULL;
-	EVP_CIPHER_CTX *ctx = NULL;
-	
-	// Input validation
-	if (!enc_data || !decoder || !ret) {
+	int tmplen = 0;
+	int update_ok = encrypt ?
+		EVP_EncryptUpdate(ctx, outbuf, &tmplen, in, (int)inlen) :
+		EVP_DecryptUpdate(ctx, outbuf, &tmplen, in, (int)inlen);
+	if (!update_ok) {
+		debug(LOG_ERR, "EVP cipher update error!");
+		return -1;
+	}
+	*outlen = tmplen;
+
+	int final_ok = encrypt ?
+		EVP_EncryptFinal_ex(ctx, outbuf + *outlen, &tmplen) :
+		EVP_DecryptFinal_ex(ctx, outbuf + *outlen, &tmplen);
+	if (!final_ok) {
+		debug(LOG_ERR, "EVP cipher final error!");
+		return -1;
+	}
+	*outlen += tmplen;
+	return 0;
+}
+
+static size_t crypt_data_internal(const uint8_t *in, size_t inlen,
+				  struct frp_coder *coder, const uint8_t *iv,
+				  int encrypt, uint8_t **ret)
+{
+	int outlen = 0;
+
+	if (!in || inlen == 0 || inlen > (size_t)INT_MAX || !coder || !ret) {
 		debug(LOG_ERR, "Invalid input parameters");
+		if (ret) *ret = NULL;
 		return 0;
 	}
 
-	// Allocate output buffer
-	outbuf = calloc(enclen + 1, 1);
+	uint8_t *outbuf = calloc(1, inlen + 1);
 	if (!outbuf) {
 		debug(LOG_ERR, "Failed to allocate output buffer");
+		*ret = NULL;
 		return 0;
 	}
+
+	EVP_CIPHER_CTX *ctx = ensure_cipher_ctx(coder, iv, encrypt);
+	if (!ctx || run_cipher_update_final(ctx, encrypt, in, inlen, outbuf, &outlen) != 0) {
+		free(outbuf);
+		*ret = NULL;
+		return 0;
+	}
+
 	*ret = outbuf;
+	return (size_t)outlen;
+}
 
-	// Initialize or reuse per-coder decryption context
-	ctx = (EVP_CIPHER_CTX *)decoder->cipher_ctx;
-	if (!ctx) {
-		ctx = EVP_CIPHER_CTX_new();
-		if (!ctx) {
-			debug(LOG_ERR, "Failed to create cipher context");
-			free(outbuf);
-			*ret = NULL;
-			return 0;
-		}
-		if (!EVP_DecryptInit_ex(ctx, EVP_aes_128_cfb(), NULL,
-					decoder->key, decoder->iv)) {
-			debug(LOG_ERR, "EVP_DecryptInit_ex error!");
-			EVP_CIPHER_CTX_free(ctx);
-			free(outbuf);
-			*ret = NULL;
-			return 0;
-		}
-		decoder->cipher_ctx = ctx;
-	}
+size_t encrypt_data(const uint8_t *src_data, size_t srclen,
+		    struct frp_coder *encoder, uint8_t **ret)
+{
+	return crypt_data_internal(src_data, srclen, encoder, NULL, 1, ret);
+}
 
-	// Perform decryption
-	if (!EVP_DecryptUpdate(ctx, outbuf, &tmplen, enc_data, enclen)) {
-		debug(LOG_ERR, "EVP_DecryptUpdate error!");
-		free(outbuf);
-		*ret = NULL;
+size_t encrypt_data_with_iv(const uint8_t *src_data, size_t srclen,
+			    struct frp_coder *encoder, const uint8_t *iv,
+			    uint8_t **ret)
+{
+	if (!iv) {
+		if (ret) *ret = NULL;
 		return 0;
 	}
-	outlen = tmplen;
+	return crypt_data_internal(src_data, srclen, encoder, iv, 1, ret);
+}
 
-	if (!EVP_DecryptFinal_ex(ctx, outbuf + outlen, &tmplen)) {
-		debug(LOG_ERR, "EVP_DecryptFinal_ex error");
-		free(outbuf);
-		*ret = NULL;
+size_t decrypt_data(const uint8_t *enc_data, size_t enclen,
+		    struct frp_coder *decoder, uint8_t **ret)
+{
+	return crypt_data_internal(enc_data, enclen, decoder, NULL, 0, ret);
+}
+
+size_t decrypt_data_with_iv(const uint8_t *enc_data, size_t enclen,
+			    struct frp_coder *decoder, const uint8_t *iv,
+			    uint8_t **ret)
+{
+	if (!iv) {
+		if (ret) *ret = NULL;
 		return 0;
 	}
-	outlen += tmplen;
-
-	return outlen;
+	return crypt_data_internal(enc_data, enclen, decoder, iv, 0, ret);
 }
 
 /**
  * @brief Frees a frp_coder structure and its members
- * 
- * This function safely frees all memory associated with a frp_coder structure,
- * including its token and salt members. It uses the SAFE_FREE macro to handle
- * NULL pointers gracefully.
+ *
+ * Safely frees cipher_ctx, token, salt, and the structure itself.
  *
  * @param encoder Pointer to the frp_coder structure to be freed. Can be NULL.
  */
-void free_encoder(struct frp_coder *encoder) 
+void free_encoder(struct frp_coder *encoder)
 {
 	free_frp_coder(encoder);
 }

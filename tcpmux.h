@@ -12,7 +12,7 @@
 
 #define MAX_STREAM_WINDOW_SIZE (8 * 1024 * 1024)  // 8MB to match frps server
 #define MAX_YAMUX_WINDOW_SIZE  (6 * 1024 * 1024)  // 6MB to match frps MaxStreamWindowSize
-#define DEFAULT_MAX_FRAME_SIZE (256 * 1024)         // 32KB max frame size (matches yamux/smux)
+#define DEFAULT_MAX_FRAME_SIZE (256 * 1024)         // 256KB max frame size
 
 enum go_away_type {
     NORMAL,
@@ -47,6 +47,7 @@ struct __attribute__((__packed__)) tcp_mux_header {
     uint32_t stream_id;
     uint32_t length;
 };
+_Static_assert(sizeof(struct tcp_mux_header) == 12, "tcp_mux_header wire layout must be 12 bytes");
 
 struct tcp_mux_flag_desc {
     enum tcp_mux_flag flag;
@@ -159,6 +160,11 @@ void handle_tcp_mux_ping(struct tcp_mux_header *tmux_hdr);
  * @brief Handles a TCP MUX go away message.
  */
 void handle_tcp_mux_go_away(struct tcp_mux_header *tmux_hdr);
+
+/**
+ * @brief Clamps available bytes against send_window and DEFAULT_MAX_FRAME_SIZE in size_t before narrowing to uint32_t.
+ */
+uint32_t tmux_calc_send_len(size_t available, uint32_t send_window);
 
 /**
  * @brief Writes data from an evbuffer to a tmux stream with flow control.

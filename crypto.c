@@ -165,6 +165,7 @@ struct frp_coder *clone_coder(const struct frp_coder *coder)
 	if (!enc) return NULL;
 
 	memcpy(enc, coder, sizeof(*coder));
+	enc->cipher_ctx = NULL;
 	enc->token = strdup(coder->token);
 	enc->salt = strdup(coder->salt);
 	enc->iv_sent = 0;  /* fresh clone has not sent IV yet */

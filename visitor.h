@@ -18,6 +18,7 @@ struct visitor_conf {
 	char    *visitor_name;       /* Section name suffix, e.g. "ssh" */
 	char    *visitor_type;       /* "stcp", "xtcp", "sudp" */
 	char    *server_name;        /* Remote proxy name to connect to */
+	char    *server_user;        /* Optional user prefix for target proxy name */
 	char    *secret_key;         /* Shared secret for authentication */
 	char    *bind_addr;          /* Local listen address (default 127.0.0.1) */
 	int      bind_port;          /* Local listen port */

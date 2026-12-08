@@ -1598,10 +1598,6 @@ static void apply_user_proxy_prefix(void)
 	struct proxy_service *cur = NULL, *tmp = NULL;
 	struct proxy_service *renamed_list = NULL;
 	HASH_ITER(hh, all_ps, cur, tmp) {
-		if (strncmp(cur->proxy_name, c_conf->user, ulen) == 0 &&
-		    cur->proxy_name[ulen] == '.') {
-			continue;
-		}
 		HASH_DEL(all_ps, cur);
 		size_t nlen = strlen(cur->proxy_name);
 		char *prefixed = malloc(ulen + 1 + nlen + 1);

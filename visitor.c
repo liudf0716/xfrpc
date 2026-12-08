@@ -716,8 +716,7 @@ static void visitor_accept_cb(struct evconnlistener *listener,
  *
  * Mirrors official frp BuildTargetServerProxyName: prefer the visitor's
  * serverUser, fall back to the client-global user, and use the bare
- * server_name when neither is available. Avoids double-prefixing if the
- * server_name already carries the selected prefix.
+ * server_name when neither is available.
  *
  * @return malloc'd string, or NULL on allocation failure
  */
@@ -736,9 +735,6 @@ static char *build_visitor_target_name(const struct visitor_conf *conf,
 		return strdup(server_name);
 
 	size_t plen = strlen(prefix);
-	if (strncmp(server_name, prefix, plen) == 0 && server_name[plen] == '.')
-		return strdup(server_name);
-
 	size_t total = plen + 1 + strlen(server_name) + 1;
 	char *name = malloc(total);
 	if (!name)

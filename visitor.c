@@ -61,6 +61,7 @@ void free_all_visitor_confs(void)
 		SAFE_FREE(vc->visitor_name);
 		SAFE_FREE(vc->visitor_type);
 		SAFE_FREE(vc->server_name);
+		SAFE_FREE(vc->server_user);
 		SAFE_FREE(vc->secret_key);
 		SAFE_FREE(vc->bind_addr);
 		SAFE_FREE(vc->fallback_to);
@@ -109,6 +110,9 @@ int parse_visitor_section(const char *section_name, const char *key, const char 
 	} else if (strcmp(key, "server_name") == 0) {
 		SAFE_FREE(vc->server_name);
 		vc->server_name = strdup(value);
+	} else if (strcmp(key, "server_user") == 0) {
+		SAFE_FREE(vc->server_user);
+		vc->server_user = strdup(value);
 	} else if (strcmp(key, "sk") == 0 || strcmp(key, "secret_key") == 0) {
 		SAFE_FREE(vc->secret_key);
 		vc->secret_key = strdup(value);
@@ -175,6 +179,7 @@ struct visitor_session {
 	struct bufferevent      *frps_bev;   /* connection to frps (legacy, unused in tmux mode) */
 	struct bufferevent      *sudp_pair_bev; /* SUDP framing pair[1] */
 	struct msg_hdr          *pending_msg; /* pre-built NewVisitorConn before connect */
+	char                    *target_name; /* built target proxy name (non-mux) */
 	struct proxy_client     *client;     /* tmux stream proxy client */
 	enum visitor_sess_state  state;
 	int                      tls_done;   /* TLS already wrapped */
@@ -190,6 +195,7 @@ static void visitor_session_free(struct visitor_session *sess)
 	if (sess->user_bev) bufferevent_free(sess->user_bev);
 	if (sess->frps_bev) bufferevent_free(sess->frps_bev);
 	if (sess->pending_msg) free(sess->pending_msg);
+	SAFE_FREE(sess->target_name);
 	free(sess);
 }
 
@@ -392,7 +398,9 @@ static void visitor_frps_event_cb(struct bufferevent *bev, short what, void *ctx
 		if (hdr) {
 			size_t total = sizeof(struct msg_hdr) + msg_ntoh(hdr->length);
 			debug(LOG_DEBUG, "Visitor [%s]: sending NewVisitorConn for proxy '%s'",
-				sess->conf->visitor_name, sess->conf->server_name);
+				sess->conf->visitor_name,
+				sess->target_name ? sess->target_name :
+					sess->conf->server_name);
 			bufferevent_write(bev, hdr, total);
 			free(hdr);
 			sess->pending_msg = NULL;
@@ -703,6 +711,42 @@ static void visitor_accept_cb(struct evconnlistener *listener,
 	visitor_start_session(base, vi, user_bev, NULL, 0);
 }
 
+/**
+ * @brief Build the target proxy name used in NewVisitorConn.
+ *
+ * Mirrors official frp BuildTargetServerProxyName: prefer the visitor's
+ * serverUser, fall back to the client-global user, and use the bare
+ * server_name when neither is available. Avoids double-prefixing if the
+ * server_name already carries the selected prefix.
+ *
+ * @return malloc'd string, or NULL on allocation failure
+ */
+static char *build_visitor_target_name(const struct visitor_conf *conf,
+				       const char *common_user)
+{
+	const char *server_name = (conf && conf->server_name) ? conf->server_name : "";
+	const char *prefix = NULL;
+
+	if (conf && conf->server_user && conf->server_user[0] != '\0')
+		prefix = conf->server_user;
+	else if (common_user && common_user[0] != '\0')
+		prefix = common_user;
+
+	if (!prefix)
+		return strdup(server_name);
+
+	size_t plen = strlen(prefix);
+	if (strncmp(server_name, prefix, plen) == 0 && server_name[plen] == '.')
+		return strdup(server_name);
+
+	size_t total = plen + 1 + strlen(server_name) + 1;
+	char *name = malloc(total);
+	if (!name)
+		return NULL;
+	snprintf(name, total, "%s.%s", prefix, server_name);
+	return name;
+}
+
 static void visitor_start_session(struct event_base *base,
 	struct visitor_instance *vi, struct bufferevent *user_bev,
 	struct bufferevent *sudp_pair_bev, int is_sudp)
@@ -782,11 +826,17 @@ static void visitor_start_session(struct event_base *base,
 			return;
 		}
 
+		char *target_name = build_visitor_target_name(sess->conf,
+			c_conf->user);
+		if (!target_name)
+			target_name = strdup(sess->conf->server_name);
+
 		struct json_object *jreq = json_object_new_object();
 		json_object_object_add(jreq, "run_id",
 			json_object_new_string(lg->run_id ? lg->run_id : ""));
 		json_object_object_add(jreq, "proxy_name",
-			json_object_new_string(sess->conf->server_name));
+			json_object_new_string(target_name ? target_name :
+				sess->conf->server_name));
 		json_object_object_add(jreq, "sign_key",
 			json_object_new_string(sign_key));
 		if (sizeof(time_t) == 4) {
@@ -805,13 +855,15 @@ static void visitor_start_session(struct event_base *base,
 		int json_len = strlen(json_str);
 
 		debug(LOG_DEBUG, "Visitor [%s]: sending NewVisitorConn for proxy '%s'",
-			sess->conf->visitor_name, sess->conf->server_name);
+			sess->conf->visitor_name,
+			target_name ? target_name : sess->conf->server_name);
 
 		send_msg_frp_server(client->ctl_bev, TypeNewVisitorConn,
 			json_str, json_len, &client->stream);
 
 		json_object_put(jreq);
 		SAFE_FREE(sign_key);
+		SAFE_FREE(target_name);
 
 		sess->state = VSESS_WAIT_RESP;
 
@@ -838,11 +890,18 @@ static void visitor_start_session(struct event_base *base,
 			return;
 		}
 
+		/* Build target proxy name; retained for the send debug log */
+		sess->target_name = build_visitor_target_name(sess->conf,
+			c_conf->user);
+		if (!sess->target_name)
+			sess->target_name = strdup(sess->conf->server_name);
+
 		struct json_object *jreq = json_object_new_object();
 		json_object_object_add(jreq, "run_id",
 			json_object_new_string(lg->run_id ? lg->run_id : ""));
 		json_object_object_add(jreq, "proxy_name",
-			json_object_new_string(sess->conf->server_name));
+			json_object_new_string(sess->target_name ? sess->target_name :
+				sess->conf->server_name));
 		json_object_object_add(jreq, "sign_key",
 			json_object_new_string(sign_key));
 		if (sizeof(time_t) == 4) {

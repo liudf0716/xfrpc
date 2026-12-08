@@ -1556,6 +1556,8 @@ static void load_toml_visitors(struct toml_doc *doc)
 			parse_visitor_section(sect_name, "type", v);
 		if ((v = toml_get(sec, "serverName")))
 			parse_visitor_section(sect_name, "server_name", v);
+		if ((v = toml_get(sec, "serverUser")))
+			parse_visitor_section(sect_name, "server_user", v);
 		if ((v = toml_get(sec, "secretKey")))
 			parse_visitor_section(sect_name, "secret_key", v);
 		if ((v = toml_get(sec, "bindAddr")))

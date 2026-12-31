@@ -25,6 +25,7 @@
 #include "msg.h"
 #include "utils.h"
 #include "tcp_redir.h"
+#include "metrics.h"
 
 #include "plugins/youtubedl.h"
 #include "plugins/telnetd.h"
@@ -86,7 +87,11 @@ void xfrpc_loop(void)
 {
 	start_xfrpc_local_service();
 	init_main_control();
+	if (metrics_server_start(get_main_control()->connect_base) < 0) {
+		debug(LOG_ERR, "Failed to start metricsServer");
+	}
 	run_control();
+	metrics_server_stop();
 	close_main_control();
 	free_all_proxy_services(); /* Clean up all proxy service configurations */
 	free_common_config();      /* Clean up common configuration */

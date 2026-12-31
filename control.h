@@ -61,6 +61,7 @@ int prepare_message(const enum msg_type type, const char *msg,
                     size_t *total_len);
 
 void control_process(struct proxy_client *client);
+int get_xfrpc_status(void);
 
 /**
  * @brief Hot-reload configuration (called on SIGHUP).

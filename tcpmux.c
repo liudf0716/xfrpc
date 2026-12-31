@@ -17,6 +17,7 @@
 #include "config.h"
 #include "control.h"
 #include "debug.h"
+#include "metrics.h"
 #include "proxy.h"
 #include "tcpmux.h"
 #include "crypto_stream.h"
@@ -660,6 +661,7 @@ int process_data(struct bufferevent *bev, struct tmux_stream *stream,
     }
 
     uint32_t orig_length = length;
+    metrics_record_client_rx(length);
     uint32_t bytes_processed = 0;
     struct proxy_client *pc = (struct proxy_client *)param;
 

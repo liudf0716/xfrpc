@@ -155,6 +155,7 @@ set(CORE_SOURCES
     tls.c
     ws_transport.c
     health_check.c
+    metrics.c
 )
 
 set(PROXY_SOURCES

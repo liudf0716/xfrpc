@@ -96,6 +96,10 @@ struct common_conf {
 	char    *log_level;           /* "trace", "debug", "info", "warn", "error" */
 	int     log_max_days;         /* log retention days */
 
+	/* Metrics and health endpoint (disabled when port is 0) */
+	char    *metrics_server_addr;
+	int     metrics_server_port;
+
 	/* Environment settings */
 	int     is_router;            /* indicates if running on router (OpenWrt/LEDE) */
 };

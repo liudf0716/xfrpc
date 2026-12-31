@@ -195,8 +195,16 @@ static int send_nathole_visitor(struct xtcp_session *sess, int pre_check)
 	nathole_gen_transaction_id(txid, sizeof(txid));
 	strncpy(sess->transaction_id, txid, sizeof(sess->transaction_id) - 1);
 
+	struct common_conf *conf = get_common_config();
+	char *target_name = build_visitor_target_name(sess->vi->conf,
+						      conf ? conf->user : NULL);
+	if (!target_name) {
+		debug(LOG_ERR, "XTCP: failed to build target proxy name");
+		return -1;
+	}
+
 	vmsg.transaction_id = txid;
-	vmsg.proxy_name = sess->vi->conf->server_name;
+	vmsg.proxy_name = target_name;
 	vmsg.pre_check = pre_check;
 #ifdef HAVE_NGTCP2
 	vmsg.protocol = "quic";
@@ -244,6 +252,7 @@ static int send_nathole_visitor(struct xtcp_session *sess, int pre_check)
 
 	char *json_str = NULL;
 	int json_len = nathole_visitor_marshal(&vmsg, &json_str);
+	free(target_name);
 
 	/* Free allocated strings and arrays */
 	SAFE_FREE(vmsg.mapped_addrs);
@@ -270,8 +279,8 @@ static int send_nathole_visitor(struct xtcp_session *sess, int pre_check)
 	      pre_check, sess->vi->conf->server_name);
 
 	/* Use the control connection's tmux stream directly */
-	send_msg_frp_server(ctl->connect_bev, TypeNatHoleVisitor,
-			    json_str, json_len, &ctl->stream);
+	send_enc_msg_frp_server(ctl->connect_bev, TypeNatHoleVisitor,
+				json_str, json_len, &ctl->stream);
 
 	SAFE_FREE(json_str);
 	sess->state = pre_check ? XTCP_STUN_PRECHECK : XTCP_STUN_EXCHANGE;

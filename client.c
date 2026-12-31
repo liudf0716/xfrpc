@@ -22,6 +22,7 @@
 
 
 #include "debug.h"
+#include "metrics.h"
 #include "client.h"
 #include "uthash.h"
 #include "control.h"
@@ -81,6 +82,18 @@ static void xfrp_worker_event_cb(struct bufferevent *bev, short what, void *ctx)
 			bufferevent_free(bev);
 		}
 	}
+}
+
+static void xfrp_worker_drain_cb(struct bufferevent *bev, void *ctx)
+{
+	struct proxy_client *client = ctx;
+	if (evbuffer_get_length(bufferevent_get_output(bev)) != 0)
+		return;
+
+	uint32_t sid = client->stream_id;
+	client->ctl_bev = NULL;
+	bufferevent_free(bev);
+	del_proxy_client_by_stream_id(sid);
 }
 
 /**
@@ -241,12 +254,12 @@ static void handle_proxy_disconnect(struct proxy_client *client,
 	if (!c_conf->tcp_mux) {
 		if (client->ctl_bev) {
 			struct evbuffer *dst = bufferevent_get_output(client->ctl_bev);
-			int ctl_fd = bufferevent_getfd(client->ctl_bev);
-			if (ctl_fd >= 0 && dst) {
-				while (evbuffer_get_length(dst) > 0) {
-					int n = evbuffer_write(dst, ctl_fd);
-					if (n <= 0) break;
-				}
+			if (dst && evbuffer_get_length(dst) > 0) {
+				bufferevent_setcb(client->ctl_bev, NULL, xfrp_worker_drain_cb,
+						  xfrp_worker_event_cb, client);
+				bufferevent_disable(client->ctl_bev, EV_READ);
+				bufferevent_enable(client->ctl_bev, EV_WRITE);
+				return;
 			}
 			bufferevent_free(client->ctl_bev);
 			client->ctl_bev = NULL;
@@ -941,6 +954,7 @@ del_proxy_client(struct proxy_client *client)
 	debug(LOG_DEBUG, "Deleting proxy client with stream ID: %d", client->stream_id);
 	
 	HASH_DEL(all_pc, client);
+	metrics_client_closed();
 	free_proxy_client(client);
 	
 	return 0;
@@ -1005,6 +1019,7 @@ struct proxy_client *new_proxy_client()
 	init_tmux_stream(&client->stream, client->stream_id, INIT);
 
 	HASH_ADD_INT(all_pc, stream_id, client);
+	metrics_client_opened();
 	debug(LOG_DEBUG, "Created new proxy client with stream ID: %d", client->stream_id);
 	
 	return client;
@@ -1029,6 +1044,7 @@ void clear_all_proxy_client()
 	HASH_ITER(hh, all_pc, current, temp) {
 		if (current) {
 			HASH_DEL(all_pc, current);
+			metrics_client_closed();
 			free_proxy_client(current);
 		}
 	}

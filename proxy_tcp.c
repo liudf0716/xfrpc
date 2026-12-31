@@ -21,6 +21,7 @@
 #include <event2/event.h>
 
 #include "debug.h"
+#include "metrics.h"
 #include "uthash.h"
 #include "common.h"
 #include "proxy.h"
@@ -636,6 +637,7 @@ void tcp_proxy_c2s_cb(struct bufferevent *bev, void *ctx)
 	if (len == 0) {
 		return;
 	}
+	metrics_record_client_tx(len);
 
 	struct common_conf *c_conf = get_common_config();
 

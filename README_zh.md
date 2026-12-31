@@ -28,6 +28,7 @@
 | | `websocket`（`ws`）、`wss`（WebSocket over TLS） | 支持 | 支持 |
 | | `transport.wireProtocol = v1` / `v2`（JSON + AES-256-GCM 控制流 AEAD） | 支持 | 支持 |
 | | `transport.tcpMux`、`poolCount`、`dialServerTimeout`、`dialServerKeepalive`、`connectServerLocalIP` | 支持 | 支持 |
+| | `transport.proxyURL`（`http://`、`socks5://`、`socks5h://`） | 支持 | 支持 |
 | **鉴权与安全** | `auth.method = "token"` / `"oidc"` | 支持 | 支持 |
 | | `auth.additionalScopes`（`HeartBeats`、`NewWorkConns`） | 支持 | 支持 |
 | | `useEncryption`（AES-128-CFB）与 `useCompression`（Snappy） | 支持 | 支持 |
@@ -51,11 +52,14 @@
 
 * **`kcp` 底层传输协议**
 * **`VirtualNet`（`virtualNet` / `virtual_net` 虚拟网卡组网）**
-* **`transport.proxyURL` 代理拨号**（配置解析时仅打印告警，暂未实现经 HTTP/SOCKS5 代理连接 `frps`）
-* **`webServer`（客户端管理后台 UI / HTTP API）与 `metricsServer`（`/metrics`、`/healthz`）**
+* **`webServer`（客户端管理后台 UI / HTTP API）**
 * **YAML / JSON 配置格式**、**Go `text/template` 模板语法**（`{{ .Envs.* }}`）及 **`ValueSource`**
 * **`https2http` / `https2https` 插件中的 HTTP/2（`enableHTTP2`）** 以及 **`http2http` 的 `hostHeaderRewrite`**
 * **CLI 子命令** `reload`、`status`、`stop`、`nathole discover` 以及无配置文件的命令行直启参数
+
+配置 `metricsServer.port` 后，xfrpc 提供轻量本地 `/healthz` 与
+Prometheus 兼容的 `/metrics` 接口，包含连接状态、活动流数量和累计流量。
+默认绑定 `127.0.0.1`，对外暴露前应增加防火墙或反向代理鉴权。
 
 ### `xfrpc` 独有的额外功能
 

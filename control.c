@@ -18,6 +18,7 @@
 #include <unistd.h>
 #include <time.h>
 #include <stdbool.h>
+#include <netdb.h>
 
 #include "debug.h"
 #include "client.h"
@@ -42,6 +43,7 @@
 #include "wire_v2.h"
 #include "aead_stream.h"
 #include "plugins/std_plugins.h"
+#include "metrics.h"
 
 static struct control *main_ctl;
 static bool xfrpc_status;
@@ -74,6 +76,154 @@ static void trigger_reconnect(void);
 static void v2_session_reset(void);
 static int g_retry_times = 0;
 
+static int connect_via_proxy(const char *proxy_url, const char *target,
+				  int target_port)
+{
+	if (!proxy_url || !target)
+		return -1;
+
+	int socks5 = 0;
+	const char *p;
+	int default_port;
+	if (strncmp(proxy_url, "http://", 7) == 0) {
+		p = proxy_url + 7;
+		default_port = 8080;
+	} else if (strncmp(proxy_url, "socks5://", 9) == 0 ||
+		   strncmp(proxy_url, "socks5h://", 10) == 0) {
+		socks5 = 1;
+		p = proxy_url + (proxy_url[6] == 'h' ? 10 : 9);
+		default_port = 1080;
+	} else {
+		return -1;
+	}
+	const char *slash = strchr(p, '/');
+	size_t host_len = slash ? (size_t)(slash - p) : strlen(p);
+	if (host_len == 0 || host_len >= 256)
+		return -1;
+	char hostport[256];
+	memcpy(hostport, p, host_len);
+	hostport[host_len] = '\0';
+	if (strchr(hostport, '@'))
+		return -1; /* Credentials require an explicit auth implementation. */
+	char *colon = strrchr(hostport, ':');
+	int proxy_port = default_port;
+	if (colon) {
+		*colon++ = '\0';
+		proxy_port = atoi(colon);
+	}
+	if (proxy_port <= 0 || proxy_port > 65535 || !*hostport)
+		return -1;
+
+	char portbuf[16];
+	snprintf(portbuf, sizeof(portbuf), "%d", proxy_port);
+	struct addrinfo hints = {0}, *res = NULL;
+	hints.ai_socktype = SOCK_STREAM;
+	hints.ai_family = AF_UNSPEC;
+	if (getaddrinfo(hostport, portbuf, &hints, &res) != 0 || !res)
+		return -1;
+
+	int fd = -1;
+	for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
+		fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+		if (fd < 0)
+			continue;
+		struct timeval tv = {.tv_sec = 10, .tv_usec = 0};
+		setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+		setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+		if (connect(fd, ai->ai_addr, ai->ai_addrlen) == 0)
+			break;
+		close(fd);
+		fd = -1;
+	}
+	freeaddrinfo(res);
+	if (fd < 0)
+		return -1;
+
+	if (socks5) {
+		unsigned char hello[] = {5, 1, 0};
+		unsigned char reply[4];
+		unsigned char tail[256];
+		if (send(fd, hello, sizeof(hello), 0) != (ssize_t)sizeof(hello) ||
+		    recv(fd, reply, 2, MSG_WAITALL) != 2 ||
+		    reply[0] != 5 || reply[1] != 0) {
+			close(fd);
+			return -1;
+		}
+		unsigned char request[4 + 255 + 2];
+		size_t target_len = strlen(target);
+		if (target_len == 0 || target_len > 255) {
+			close(fd);
+			return -1;
+		}
+		request[0] = 5;
+		request[1] = 1;
+		request[2] = 0;
+		request[3] = 3;
+		request[4] = (unsigned char)target_len;
+		memcpy(request + 5, target, target_len);
+		request[5 + target_len] = (unsigned char)(target_port >> 8);
+		request[6 + target_len] = (unsigned char)target_port;
+		if (send(fd, request, 7 + target_len, 0) != (ssize_t)(7 + target_len) ||
+		    recv(fd, reply, 4, MSG_WAITALL) != 4 || reply[0] != 5 ||
+		    reply[1] != 0) {
+			close(fd);
+			return -1;
+		}
+		size_t addr_len = reply[3] == 1 ? 4 : reply[3] == 4 ? 16 :
+			(reply[3] == 3 ? 1 : 0);
+		if (addr_len == 0)
+			goto socks5_fail;
+		if (reply[3] == 3) {
+			if (recv(fd, tail, 1, MSG_WAITALL) != 1)
+				goto socks5_fail;
+			addr_len = tail[0];
+		}
+		if (addr_len > sizeof(tail) ||
+		    recv(fd, tail, addr_len, MSG_WAITALL) != (ssize_t)addr_len ||
+		    recv(fd, tail, 2, MSG_WAITALL) != 2) {
+	socks5_fail:
+			close(fd);
+			return -1;
+		}
+		evutil_make_socket_nonblocking(fd);
+		return fd;
+	}
+
+	char request[1024];
+	int request_len = snprintf(request, sizeof(request),
+		"CONNECT %s:%d HTTP/1.1\r\nHost: %s:%d\r\n"
+		"Proxy-Connection: Keep-Alive\r\n\r\n",
+		target, target_port, target, target_port);
+	if (request_len < 0 || (size_t)request_len >= sizeof(request) ||
+	    send(fd, request, (size_t)request_len, 0) != request_len) {
+		close(fd);
+		return -1;
+	}
+
+	char response[16384];
+	size_t used = 0;
+	while (used + 1 < sizeof(response)) {
+		ssize_t n = recv(fd, response + used, sizeof(response) - used - 1, 0);
+		if (n <= 0) {
+			close(fd);
+			return -1;
+		}
+		used += (size_t)n;
+		response[used] = '\0';
+		if (strstr(response, "\r\n\r\n"))
+			break;
+	}
+	int status = 0;
+	if (sscanf(response, "HTTP/%*u.%*u %d", &status) != 1 ||
+	    status != 200) {
+		debug(LOG_ERR, "HTTP proxy CONNECT failed with status %d", status);
+		close(fd);
+		return -1;
+	}
+	evutil_make_socket_nonblocking(fd);
+	return fd;
+}
+
 /**
  * Check if xfrpc client is connected to server
  *
@@ -82,6 +232,11 @@ static int g_retry_times = 0;
 static bool is_xfrpc_connected(void)
 {
 	return xfrpc_status;
+}
+
+int get_xfrpc_status(void)
+{
+	return xfrpc_status ? 1 : 0;
 }
 
 /**
@@ -174,7 +329,7 @@ static void handle_client_connected(struct proxy_client *client, struct bufferev
 	if (c_conf && c_conf->tcp_mux) {
 		new_work_connection(bev, &main_ctl->stream);
 	} else {
-		new_work_connection(bev, NULL);
+		new_work_connection(bev, &client->stream);
 	}
 	set_xfrpc_status(true);
 
@@ -296,6 +451,10 @@ static int init_direct_client(struct proxy_client *client,
 	}
 
 	bufferevent_setcb(bev, NULL, NULL, client_start_event_cb, client);
+	if (c_conf && c_conf->proxy_url && *c_conf->proxy_url &&
+	    !tls_is_enabled()) {
+		client_start_event_cb(bev, BEV_EVENT_CONNECTED, client);
+	}
 	
 	return 0;
 }
@@ -590,9 +749,26 @@ struct bufferevent *connect_server(struct event_base *base, const char *name, co
 		return quic_open_work_stream(base);
 	}
 
+	/* transport.proxyURL uses an HTTP CONNECT tunnel for TCP/TLS transports.
+	 * QUIC is intentionally excluded above because HTTP proxies cannot carry
+	 * the datagram transport used by frp. */
+	int proxied = c_conf && c_conf->proxy_url && *c_conf->proxy_url &&
+		c_conf->protocol && strcmp(c_conf->protocol, "quic") != 0 &&
+		strcmp(name, c_conf->server_addr) == 0 && port == c_conf->server_port;
+	evutil_socket_t proxy_fd = -1;
+	if (proxied) {
+		proxy_fd = connect_via_proxy(c_conf->proxy_url, name, port);
+		if (proxy_fd < 0) {
+			debug(LOG_ERR, "Failed to connect to %s:%d through HTTP proxy",
+			      name, port);
+			return NULL;
+		}
+	}
+
 	// Create new bufferevent socket (optionally bound to connect_server_local_ip)
 	evutil_socket_t pre_fd = -1;
-	if (c_conf && c_conf->connect_server_local_ip && *c_conf->connect_server_local_ip &&
+	if (!proxied && c_conf && c_conf->connect_server_local_ip &&
+	    *c_conf->connect_server_local_ip &&
 	    strcmp(name, c_conf->server_addr) == 0 && port == c_conf->server_port) {
 		pre_fd = socket(AF_INET, SOCK_STREAM, 0);
 		if (pre_fd >= 0) {
@@ -609,7 +785,8 @@ struct bufferevent *connect_server(struct event_base *base, const char *name, co
 		}
 	}
 
-	struct bufferevent *bev = bufferevent_socket_new(base, pre_fd, BEV_OPT_CLOSE_ON_FREE);
+	struct bufferevent *bev = bufferevent_socket_new(base,
+		proxied ? proxy_fd : pre_fd, BEV_OPT_CLOSE_ON_FREE);
 	if (!bev) {
 		if (pre_fd >= 0) evutil_closesocket(pre_fd);
 		debug(LOG_ERR, "Failed to create new bufferevent socket");
@@ -639,6 +816,13 @@ struct bufferevent *connect_server(struct event_base *base, const char *name, co
 	if (is_srv_target && c_conf->dial_server_timeout > 0) {
 		struct timeval tv = { .tv_sec = c_conf->dial_server_timeout, .tv_usec = 0 };
 		bufferevent_set_timeouts(bev, NULL, &tv);
+	}
+
+	if (proxied) {
+		int fd = bufferevent_getfd(bev);
+		int one = 1;
+		setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+		return bev;
 	}
 
 	/* Dial through the underlying socket when using a TLS filter */
@@ -2390,6 +2574,12 @@ static void start_base_connect()
 		bufferevent_free(main_ctl->connect_bev);
 		exit(1);
 	}
+
+	/* Proxy handshakes return an already-connected socket, so libevent does
+	 * not emit BEV_EVENT_CONNECTED for the control connection. */
+	if (c_conf->proxy_url && *c_conf->proxy_url && !tls_is_enabled()) {
+		connect_event_cb(main_ctl->connect_bev, BEV_EVENT_CONNECTED, NULL);
+	}
 }
 
 /**
@@ -2912,6 +3102,10 @@ void start_login_frp_server(struct event_base *base)
 
 	bufferevent_enable(bev, EV_WRITE|EV_READ);
 	bufferevent_setcb(bev, NULL, NULL, connect_event_cb, NULL);
+	if (c_conf && c_conf->proxy_url && *c_conf->proxy_url &&
+	    !tls_is_enabled()) {
+		connect_event_cb(bev, BEV_EVENT_CONNECTED, NULL);
+	}
 }
 
 /**
@@ -3294,6 +3488,9 @@ void reload_xfrpc_config(void)
 
 	/* 3. Reload config from file */
 	load_config(config_file);
+	metrics_server_stop();
+	if (metrics_server_start(main_ctl ? main_ctl->connect_base : NULL) < 0)
+		debug(LOG_ERR, "Failed to restart metricsServer after reload");
 
 	/* 4. Reconnect cleanly with updated config (rebuilds mux streams & proxies) */
 	trigger_reconnect();

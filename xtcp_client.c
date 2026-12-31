@@ -229,8 +229,8 @@ static int send_nathole_client(struct xtcp_client_session *sess)
 	debug(LOG_DEBUG, "XTCP-CLIENT: sending NatHoleClient for '%s'",
 	      sess->ps->proxy_name);
 
-	send_msg_frp_server(ctl->connect_bev, TypeNatHoleClient,
-			    json_str, json_len, &ctl->stream);
+	send_enc_msg_frp_server(ctl->connect_bev, TypeNatHoleClient,
+				json_str, json_len, &ctl->stream);
 
 	free(json_str);
 	sess->state = XTCP_CLI_WAIT_RESP;
@@ -852,8 +852,8 @@ static void xtcp_client_report_result(struct xtcp_client_session *sess, int succ
 	if (json_len > 0 && json_str) {
 		struct control *ctl = get_main_control();
 		if (ctl && ctl->connect_bev) {
-			send_msg_frp_server(ctl->connect_bev, TypeNatHoleReport,
-					    json_str, json_len, &ctl->stream);
+			send_enc_msg_frp_server(ctl->connect_bev, TypeNatHoleReport,
+						json_str, json_len, &ctl->stream);
 		}
 		free(json_str);
 	}

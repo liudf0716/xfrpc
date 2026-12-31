@@ -720,8 +720,8 @@ static void visitor_accept_cb(struct evconnlistener *listener,
  *
  * @return malloc'd string, or NULL on allocation failure
  */
-static char *build_visitor_target_name(const struct visitor_conf *conf,
-				       const char *common_user)
+char *build_visitor_target_name(const struct visitor_conf *conf,
+				const char *common_user)
 {
 	const char *server_name = (conf && conf->server_name) ? conf->server_name : "";
 	const char *prefix = NULL;

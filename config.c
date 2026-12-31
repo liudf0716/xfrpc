@@ -91,6 +91,7 @@ void free_common_config(void)
 	SAFE_FREE(c_conf->auth_additional_scopes);
 	SAFE_FREE(c_conf->log_to);
 	SAFE_FREE(c_conf->log_level);
+	SAFE_FREE(c_conf->metrics_server_addr);
 	SAFE_FREE(c_conf->protocol);
 	SAFE_FREE(c_conf->wire_protocol);
 	SAFE_FREE(c_conf);
@@ -898,6 +899,14 @@ static int common_handler(void *user, const char *section, const char *name, con
 	else if (MATCH("common", "tcp_mux")) {
 		config->tcp_mux = is_true(value);
 	}
+	else if (MATCH("common", "metrics_server_addr")) {
+		SAFE_FREE(config->metrics_server_addr);
+		config->metrics_server_addr = strdup(value);
+		assert(config->metrics_server_addr);
+	}
+	else if (MATCH("common", "metrics_server_port")) {
+		config->metrics_server_port = atoi(value);
+	}
 	else if (MATCH("common", "protocol")) {
 		SAFE_FREE(config->protocol);
 		config->protocol = strdup(value);
@@ -1027,6 +1036,8 @@ static void init_common_conf(struct common_conf *config) {
 	config->log_to = NULL;
 	config->log_level = NULL;
 	config->log_max_days = 3;
+	config->metrics_server_addr = strdup("127.0.0.1");
+	config->metrics_server_port = 0;
 	config->is_router = 0;
 }
 
@@ -1123,6 +1134,14 @@ static void validate_heartbeat_config(void) {
 		debug(LOG_ERR, "Error: heartbeat_timeout must be greater than heartbeat_interval");
 		exit(EXIT_FAILURE);
 	}
+	if (c_conf->pool_count < 0 || c_conf->pool_count > 100000) {
+		debug(LOG_ERR, "Error: poolCount must be between 0 and 100000");
+		exit(EXIT_FAILURE);
+	}
+	if (c_conf->metrics_server_port < 0 || c_conf->metrics_server_port > 65535) {
+		debug(LOG_ERR, "Error: metricsServer.port must be between 0 and 65535");
+		exit(EXIT_FAILURE);
+	}
 }
 
 /**
@@ -1197,6 +1216,12 @@ static void load_toml_common(struct toml_doc *doc)
 	}
 	if ((v = toml_get(root, "udpPacketSize")))
 		c_conf->udp_packet_size = atoi(v);
+	if ((v = toml_get(root, "metricsServer.addr"))) {
+		SAFE_FREE(c_conf->metrics_server_addr);
+		c_conf->metrics_server_addr = strdup(v);
+	}
+	if ((v = toml_get(root, "metricsServer.port")))
+		c_conf->metrics_server_port = atoi(v);
 
 	/* Auth */
 	if ((v = toml_get(root, "auth.token"))) {
@@ -1262,8 +1287,6 @@ static void load_toml_common(struct toml_doc *doc)
 		c_conf->tcp_mux = is_true(v);
 	if ((v = toml_get(root, "transport.poolCount"))) {
 		c_conf->pool_count = atoi(v);
-		if (c_conf->pool_count < 0)
-			c_conf->pool_count = 1;
 	}
 	if ((v = toml_get(root, "transport.dialServerTimeout")))
 		c_conf->dial_server_timeout = atoi(v);
@@ -1276,7 +1299,7 @@ static void load_toml_common(struct toml_doc *doc)
 	if ((v = toml_get(root, "transport.proxyURL"))) {
 		SAFE_FREE(c_conf->proxy_url);
 		c_conf->proxy_url = strdup(v);
-		debug(LOG_WARNING, "transport.proxyURL (%s) is not yet supported for dialing frps, ignoring", v);
+		debug(LOG_INFO, "transport.proxyURL configured: %s", v);
 	} else if (getenv("http_proxy") && *getenv("http_proxy")) {
 		SAFE_FREE(c_conf->proxy_url);
 		c_conf->proxy_url = strdup(getenv("http_proxy"));
@@ -1345,6 +1368,10 @@ static void load_toml_proxies(struct toml_doc *doc)
 		if (!name) {
 			debug(LOG_ERR, "TOML: proxies[%d] has no name", i);
 			continue;
+		}
+		if (get_proxy_service(name)) {
+			debug(LOG_ERR, "TOML: duplicate proxy name [%s]", name);
+			exit(EXIT_FAILURE);
 		}
 
 		struct proxy_service *ps = new_proxy_service(name);

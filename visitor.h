@@ -32,6 +32,9 @@ struct visitor_conf {
 
 struct visitor_session;
 
+char *build_visitor_target_name(const struct visitor_conf *conf,
+				const char *common_user);
+
 /* Runtime visitor instance */
 struct visitor_instance {
 	struct visitor_conf         *conf;

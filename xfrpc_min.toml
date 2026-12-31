@@ -1,6 +1,9 @@
 # xfrpc minimal TOML configuration example
 serverAddr = "0.0.0.0"
 serverPort = 7000
+# Optional local health and Prometheus-compatible metrics endpoint.
+# metricsServer.addr = "127.0.0.1"
+# metricsServer.port = 7400
 # transport.wireProtocol = "v2"   # requires frps >= 0.69; default is v1
 
 auth.method = "token"

@@ -28,6 +28,7 @@ While official Go `frpc` binaries typically require 15+ MB of storage, `xfrpc` c
 | | `websocket` (`ws`), `wss` (WebSocket over TLS) | Yes | Yes |
 | | `transport.wireProtocol = v1` / `v2` (JSON + AES-256-GCM AEAD) | Yes | Yes |
 | | `transport.tcpMux`, `poolCount`, `dialServerTimeout`, `dialServerKeepalive`, `connectServerLocalIP` | Yes | Yes |
+| | `transport.proxyURL` (`http://`, `socks5://`, `socks5h://`) | Yes | Yes |
 | **Auth & Security** | `auth.method = "token"` / `"oidc"` | Yes | Yes |
 | | `auth.additionalScopes` (`HeartBeats`, `NewWorkConns`) | Yes | Yes |
 | | `useEncryption` (AES-128-CFB) & `useCompression` (Snappy) | Yes | Yes |
@@ -51,11 +52,15 @@ To keep the binary minimal for embedded devices, the following official `frpc` f
 
 * **`kcp` transport protocol**
 * **`VirtualNet` (`virtualNet` / `virtual_net` TUN device)**
-* **`transport.proxyURL` dialing** (parsed with a warning log; connecting to `frps` via an upstream HTTP/SOCKS5 proxy is not implemented)
-* **`webServer` (Client Admin UI / HTTP API) & `metricsServer` (`/metrics`, `/healthz`)**
+* **`webServer` (Client Admin UI / HTTP API)** (not implemented)
 * **YAML / JSON config formats**, **Go `text/template` expressions** (`{{ .Envs.* }}`), and **`ValueSource`**
 * **HTTP/2 (`enableHTTP2`)** in `https2http` / `https2https` plugins & `hostHeaderRewrite` in `http2http`
 * **CLI subcommands** `reload`, `status`, `stop`, `nathole discover`, and config-less CLI proxy flags
+
+`metricsServer` is supported as a lightweight local endpoint when
+`metricsServer.port` is configured. It exposes `/healthz` and `/metrics`;
+the latter contains connection state, active streams, and cumulative traffic
+counters. Bind it to loopback unless it is protected by an external firewall.
 
 ### Extra Features Unique to `xfrpc`
 

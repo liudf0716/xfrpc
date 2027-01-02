@@ -153,7 +153,7 @@ static void dump_common_conf(void)
 	debug(LOG_DEBUG, "Section[common]: {server_addr:%s, server_port:%d, auth_token:%s, interval:%d, timeout:%d, tls:%d}",
 		c_conf->server_addr, 
 		c_conf->server_port, 
-		c_conf->auth_token, 
+		"[redacted]",
 		c_conf->heartbeat_interval, 
 		c_conf->heartbeat_timeout,
 		c_conf->tls_enable);
